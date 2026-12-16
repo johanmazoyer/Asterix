@@ -17,9 +17,9 @@ def test_all_coronagraphs():
     Coronaconfig.update({"filename_instr_apod": "RoundPup"})
 
     # Set coronagraph to be tested
-    coros_to_test = ["fqpm", "wrapped_vortex", "classiclyot", "knife", "hlc", "vortex", "perfect"]
-    expected_attenuation = [1e-20, 1e-8, 5e-3, 1e-2, 1e-3, 5e-9,  1e-20]  # Note that these are for the 200 px pupil
-    atols = [0, 1e-14, 1e-14, np.nan, 1e-14, 1e-14, 0]  # zeros are for perfect coronagraphs
+    coros_to_test = ["fqpm", "wrapped_vortex", "classiclyot", "knife", "hlc", "vortex", "slpm", "perfect"]
+    expected_attenuation = [1e-20, 1e-8, 5e-3, 1e-2, 1e-3, 5e-9,  1e-20, 1e-20]  # Note that these are for the 200 px pupil
+    atols = [0, 1e-14, 1e-14, np.nan, 1e-14, 1e-14, 0, 0]  # zeros are for perfect coronagraphs
 
     for i, coro in enumerate(coros_to_test):
         Coronaconfig.update({"corona_type": coro})
@@ -55,7 +55,7 @@ def test_all_coronagraphs_polychromatic():
     Coronaconfig.update({"achrom_phase_coro": False})
 
     # Set coronagraph to be tested
-    coros_to_test = ["fqpm", "wrapped_vortex", "classiclyot", "knife", "hlc", "vortex"]
+    coros_to_test = ["fqpm", "wrapped_vortex", "classiclyot", "knife", "hlc", "vortex", "slpm"]
 
     # We do not add any performance tests because most coronagraphs aren't great
     # in polychromatic, but it should at least run.
