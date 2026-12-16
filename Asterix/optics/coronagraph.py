@@ -604,7 +604,6 @@ class Coronagraph(optsy.OpticalSystem):
 
         return fqpm
 
-    
     def SLPM(self):
         """Create a Six-Level Phase Mask coronagraph.
 
