@@ -175,7 +175,7 @@ class Coronagraph(optsy.OpticalSystem):
             self.FPmsk = self.SLPM()
             if self.achrom_phase_coro:
                 self.string_os += '_' + "achrom"
-            self.perfect_coro = False
+            self.perfect_coro = True
 
         if coroconfig["filename_instr_lyot"] == "RoundPup":
             ratio_rad_lyot = coroconfig["diam_lyot_in_m"] / self.diam_pup_in_m
