@@ -77,7 +77,7 @@ class Coronagraph(optsy.OpticalSystem):
 
         self.achrom_phase_coro = coroconfig["achrom_phase_coro"]
 
-        # The way we define the focal plane mask depends on the type of coronagraph (fqpm, HLC, Vortex, etc),
+        # The way we define the focal plane mask depends on the type of coronagraph (fqpm, slpm, HLC, Vortex, etc),
         # but also on the propagation method (mft, fft, etc). For most propagation methods, there are internal
         # propagation parameters that can be adjusted (usually at least the number of pixels in the focal plane),
         # which will have an impact on the precision of the simulation. These parameters are not physical parameters
@@ -96,7 +96,7 @@ class Coronagraph(optsy.OpticalSystem):
             rad_LyotFP_pix = self.rad_lyot_fpm * self.Lyot_fpm_sampling
             self.dim_fpm = 2 * int(2.2 * rad_LyotFP_pix / 2)
 
-        elif self.corona_type == "wrapped_vortex":
+        elif self.corona_type in ["wrapped_vortex"]:
             self.prop_apod2lyot = 'regional-sampling'
             if self.prad < 100:
                 raise ValueError("In regional-sampling mode, [modelconfig]['diam_pup_in_pix'] parameter must "
@@ -107,7 +107,7 @@ class Coronagraph(optsy.OpticalSystem):
             self.dim_fpm = 300
             self.nbrs_res_list = [10, 78]
 
-        elif self.corona_type in ("vortex", "fqpm", "knife"):
+        elif self.corona_type in ("vortex", "fqpm", "knife", "slpm"):
             self.prop_apod2lyot = 'mft'
 
         else:
@@ -167,6 +167,15 @@ class Coronagraph(optsy.OpticalSystem):
             self.perfect_coro = False
             if self.achrom_phase_coro:
                 self.string_os += '_' + "achrom"
+
+        elif self.corona_type == "slpm":
+            # we use the same error as for the FQPM, but it can be changed in the future if needed.
+            # (we actually never used the err_fqpm kw)
+            self.err_slpm = coroconfig["err_fqpm"]
+            self.FPmsk = self.SLPM()
+            if self.achrom_phase_coro:
+                self.string_os += '_' + "achrom"
+            self.perfect_coro = True
 
         if coroconfig["filename_instr_lyot"] == "RoundPup":
             ratio_rad_lyot = coroconfig["diam_lyot_in_m"] / self.diam_pup_in_m
@@ -595,6 +604,58 @@ class Coronagraph(optsy.OpticalSystem):
 
         return fqpm
 
+    def SLPM(self):
+        """Create a Six-Level Phase Mask coronagraph.
+
+        Six sectors (boundaries at 0/90/135/180/270/315 deg clockwise from
+        the top vertical line) with phase shifts of 0, pi or 2pi at the
+        design wavelength, as in Patru et al. 2018, Opt. Express 26, 10007.
+
+        AUTHOR : Johan Mazoyer (adapted from the FQPM routine)
+
+        Returns
+        --------
+        slpm : list of len(self.wav_vec) 2D arrays
+            Complex transmission of the SLPM mask at all wavelengths.
+        """
+
+        if self.prop_apod2lyot == "fft":
+            maxdimension_array_fpm = np.max(self.dim_fp_fft)
+        elif self.prop_apod2lyot == "mft":
+            maxdimension_array_fpm = self.dimScience
+        else:
+            maxdimension_array_fpm = self.dim_fpm
+
+        phase_slpm = slpm_mask(maxdimension_array_fpm)
+
+        slpm = []
+        for i, wav in enumerate(self.wav_vec):
+            if self.prop_apod2lyot == "fft":
+                dim_fp = self.dim_fp_fft[i]
+            elif self.prop_apod2lyot == "mft":
+                dim_fp = self.dimScience
+            else:
+                dim_fp = self.dim_fpm
+
+            slpm_thick_cut = crop_or_pad_image(phase_slpm, dim_fp)
+
+            # Phase error applied on the etched (non-zero) sectors only,
+            # keeping the 0 / pi / 2pi level structure intact.
+            phase6lvl = slpm_thick_cut.copy()
+
+            # add error in the width of the mask
+            phase6lvl[np.where(slpm_thick_cut != 0)] += self.err_slpm
+
+            if self.achrom_phase_coro:
+                # If we want to do an achromatic slpm, we do not include a variation
+                # of the phase with the wl.
+                slpm.append(np.exp(1j * phase6lvl, dtype=self.dtype_complex))
+            else:
+                # In the general case, we use the EF_from_phase_and_ampl which handle the phase chromaticity.
+                slpm.append(self.EF_from_phase_and_ampl(phase_abb=phase6lvl, wavelengths=wav))
+
+        return slpm
+
     def Vortex(self, vortex_charge=2):
         """Create a vortex coronagraph with charge 'vortex_charge'.
 
@@ -827,6 +888,40 @@ def fqpm_mask(dim):
 
     return fqpm_thick
 
+
+def slpm_mask(dim):
+    """Phase map of a Six-Level Phase Mask (SLPM).
+
+    Six sectors with boundaries at 0/90/135/180/270/315 deg (clockwise
+    from the vertical top line) and uniform phase shifts of pi, 0 or 2pi
+    at the design wavelength (Patru et al. 2018, Opt. Express 26, 10007).
+
+    Parameters
+    ----------
+    dim : int
+        Size of the square output array, in pixels.
+
+    Returns
+    -------
+    mask : 2D array
+        Phase shift (rad) of the SLPM at each pixel.
+    """
+    y, x = np.indices((dim, dim))
+    xc = yc = (dim - 1) / 2.0
+
+    # Azimuth in degrees, clockwise from the top vertical, in [0, 360)
+    theta = np.degrees(np.arctan2(x - xc, -(y - yc))) % 360.0
+
+    # Sector boundaries and phase levels, clockwise from the top.
+    # Diagonal transitions (135, 315 deg) are 0-2pi; horizontal/vertical
+    # transitions are pi-type, as described in Patru et al. 2018.
+    bounds = [0, 90, 135, 180, 270, 315, 360]
+    levels = [np.pi, 0.0, 2 * np.pi, np.pi, 0.0, 2 * np.pi]
+
+    mask = np.zeros((dim, dim))
+    for i in range(6):
+        mask[(theta >= bounds[i]) & (theta < bounds[i + 1])] = levels[i]
+    return mask
 
 def create_wrapped_vortex_mask(dim,
                                thval,
