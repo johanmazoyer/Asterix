@@ -1,7 +1,7 @@
 import os
 import numpy as np
 
-from Asterix.utils import save_plane_in_fits, crop_or_pad_image
+from Asterix.utils import save_plane_in_fits, crop_or_pad_image, rebin
 import Asterix.optics.optical_systems as optsy
 import Asterix.optics.pupil as pupil
 import Asterix.optics.propagation_functions as prop
@@ -42,11 +42,17 @@ class Coronagraph(optsy.OpticalSystem):
 
         self.corona_type = coroconfig["corona_type"].lower()
 
+        # Self-Coherent Camera (SCC) option, see [Coronaconfig]['scc'] parameter
+        self.scc = coroconfig["scc"] if "scc" in coroconfig else False
+
         # Special case of the perfect coronagraph
         # (defined here : https://compass.pages.obspm.fr/website/tutorials/2023-07-19-coronagraph/)
         # we skip all definition as this coronagraph doe not have the normal attribute of a coronagraph
         # (no apodizer, no focal plane mask, no Lyot stop).
         if self.corona_type == "perfect":
+            if self.scc:
+                raise ValueError("Cannot use the SCC with a perfect coronagraph: the SCC reference pinhole "
+                                 "is added in the Lyot stop and a perfect coronagraph has no Lyot stop.")
             if modelconfig['filename_instr_pup'] == "Clear":
                 raise ValueError("Cannot have a perfect coronagraph without a pupil: set modelconfig['filename_instr_pup'] to something not 'Clear'.")
 
@@ -189,6 +195,44 @@ class Coronagraph(optsy.OpticalSystem):
                                     Model_local_dir=Model_local_dir)
 
         self.string_os += '_LS' + self.lyot_pup.string_os
+
+        # Self-Coherent Camera (SCC, Baudoz et al. 2006): we add a small reference pinhole in the
+        # opaque part of the Lyot stop. The light diffracted out of the geometric pupil by the focal
+        # plane mask and transmitted by this pinhole acts as a reference wave in the science focal
+        # plane, interfering with the coronagraphic residual electric field to create fringes that
+        # encode the complex electric field.
+        if self.scc:
+            if len(coroconfig["scc_ref_hole_pos"]) != 2:
+                raise ValueError("[Coronaconfig]['scc_ref_hole_pos'] must be a list of 2 floats (x, y).")
+            self.scc_ref_hole_rad_pix = coroconfig["scc_ref_hole_rad"] * self.prad
+            self.scc_ref_hole_pos_pix = np.asarray(coroconfig["scc_ref_hole_pos"], dtype=float) * self.prad
+
+            # the optical axis is in between the 4 central pixels of the pupil plane arrays
+            center_pix = self.dim_overpad_pupil / 2 - 0.5
+            hole_center_pix = center_pix + self.scc_ref_hole_pos_pix
+
+            if np.hypot(self.scc_ref_hole_pos_pix[0],
+                        self.scc_ref_hole_pos_pix[1]) + self.scc_ref_hole_rad_pix >= self.dim_overpad_pupil / 2:
+                raise ValueError("The SCC reference pinhole does not fit in the Lyot plane array: decrease "
+                                 "[Coronaconfig]['scc_ref_hole_rad'] or [Coronaconfig]['scc_ref_hole_pos'].")
+            # the reference pinhole must sample the light blocked by the Lyot stop, so its center must be
+            # in the opaque part of the Lyot stop (outside its clear aperture)
+            if np.any(self.lyot_pup.pup[..., int(np.round(hole_center_pix[1])),
+                                        int(np.round(hole_center_pix[0]))] > 0):
+                raise ValueError("The SCC reference pinhole must be located in the opaque part of the Lyot stop "
+                                 "(outside its clear aperture), so that it samples the light diffracted by the "
+                                 "focal plane mask. Change [Coronaconfig]['scc_ref_hole_pos'] (in units of the "
+                                 "entrance pupil radius, e.g. between diam_lyot_in_m/2 and diam_pup_in_m/2 for a "
+                                 "RoundPup Lyot stop).")
+
+            self.scc_ref_hole = scc_reference_hole(self.dim_overpad_pupil,
+                                                     self.scc_ref_hole_rad_pix,
+                                                     hole_x=self.scc_ref_hole_pos_pix[0],
+                                                     hole_y=self.scc_ref_hole_pos_pix[1],
+                                                     grey_pup_bin_factor=self.grey_pup_bin_factor)
+            # transmission of the Lyot stop with the reference pinhole (capped at 1 where they overlap)
+            self.lyot_pup.pup = np.clip(self.lyot_pup.pup + self.scc_ref_hole, 0., 1.)
+            self.string_os += '_SCC'
 
         if self.prop_apod2lyot in ['mft', 'mft-babinet'] and self.precalculate_mft_matrices:
 
@@ -888,6 +932,70 @@ def fqpm_mask(dim):
 
     return fqpm_thick
 
+
+def scc_reference_hole(dim_pp, hole_rad, hole_x=0., hole_y=0., grey_pup_bin_factor=1):
+    """Create the reference pinhole of a Self-Coherent Camera (SCC): a small round
+    aperture centered at (hole_x, hole_y) pixels from the optical axis in an array
+    of size dim_pp.
+
+    The optical axis is in between the 4 central pixels (same convention as
+    phase_ampl.roundpupil with center_pos='b'), x is along the second array axis
+    and y along the first array axis.
+
+    All lengths (hole_rad, hole_x, hole_y) are expressed in pixels of the *output*
+    array of size dim_pp, i.e. the same pixel units as the pupil radius prad in the
+    pupil plane. They are NOT expressed in pixels of the oversampled array used
+    internally when grey_pup_bin_factor > 1 (see below).
+
+    Parameters
+    ----------
+    dim_pp : int
+        Size of the output array (in pixels).
+    hole_rad : float
+        Radius of the reference pinhole in pixels of the output array (dim_pp).
+        Must be >= 1 output pixel.
+    hole_x : float, default 0.
+        Position of the center of the pinhole along the x axis, in pixels of the
+        output array.
+    hole_y : float, default 0.
+        Position of the center of the pinhole along the y axis, in pixels of the
+        output array.
+    grey_pup_bin_factor : int, default 1
+        Edge smoothing factor (same convention as phase_ampl.roundpupil). If > 1,
+        the pinhole is first drawn on an oversampled array of size
+        dim_pp * grey_pup_bin_factor, with radius hole_rad * grey_pup_bin_factor and
+        center at (hole_x * grey_pup_bin_factor, hole_y * grey_pup_bin_factor), and
+        this array is then rebinned by grey_pup_bin_factor (rebin with
+        center_on_pixel=False, which preserves the between-4-pixels centering).
+        The returned hole therefore has exactly the requested radius and position in
+        output pixels; only its edge is smoothed over ~1 output pixel.
+
+    Returns
+    -------
+    hole : 2D array of size (dim_pp, dim_pp)
+        Transmission of the reference pinhole (1 inside the hole, 0 outside, with grey
+        values at the edge if grey_pup_bin_factor > 1).
+    """
+    if hole_rad < 1:
+        raise ValueError(f"The SCC reference pinhole radius ({hole_rad} pixel) must be >= 1 pixel. "
+                         "Increase [Coronaconfig]['scc_ref_hole_rad'] or [modelconfig]['diam_pup_in_pix'].")
+
+    if grey_pup_bin_factor > 1:
+        dim_large = dim_pp * grey_pup_bin_factor
+        xx, yy = np.meshgrid(np.arange(dim_large) - dim_large // 2 + 0.5,
+                             np.arange(dim_large) - dim_large // 2 + 0.5)
+        rr = np.hypot(xx - hole_x * grey_pup_bin_factor, yy - hole_y * grey_pup_bin_factor)
+        hole_large = np.zeros((dim_large, dim_large))
+        hole_large[rr <= hole_rad * grey_pup_bin_factor] = 1.
+        hole = rebin(hole_large, factor=grey_pup_bin_factor, center_on_pixel=False)
+    else:
+        xx, yy = np.meshgrid(np.arange(dim_pp) - dim_pp // 2 + 0.5,
+                             np.arange(dim_pp) - dim_pp // 2 + 0.5)
+        rr = np.hypot(xx - hole_x, yy - hole_y)
+        hole = np.zeros((dim_pp, dim_pp))
+        hole[rr <= hole_rad] = 1.
+
+    return hole
 
 def slpm_mask(dim):
     """Phase map of a Six-Level Phase Mask (SLPM).

@@ -205,6 +205,12 @@ If phase coronagraph:
 
     - ``achrom_phase_coro`` : bool. We can choose to use it in achromatic mode (the phase focal plane mask diplays the same behavior for each wavelengths) or not (phase is introduced by material step and therefore chromatic behavior).
 
+Self-Coherent Camera (SCC, Baudoz et al. 2006):
+
+    - ``scc`` : bool. If True, a small reference pinhole is added in the opaque part of the Lyot stop (outside its clear aperture).
+    - ``scc_ref_hole_rad`` : float, radius of the SCC reference pinhole, in units of the entrance pupil radius (in the Lyot plane).
+    - ``scc_ref_hole_pos`` : list of 2 floats (x, y), position of the center of the SCC reference pinhole, in units of the entrance pupil radius (in the Lyot plane).  It must be located in the opaque part of the Lyot stop, i.e. outside the clear aperture and fit in the simulated Lyot plane (see ['overpadding_pupilplane_factor'] parameter).
+
 
 [Estimationconfig]
 ~~~~~~~~~~~~~~~~~~~~~~
