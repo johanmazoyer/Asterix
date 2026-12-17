@@ -120,6 +120,15 @@ class Coronagraph(optsy.OpticalSystem):
             raise ValueError(f"The requested coronagraph mode '{self.corona_type}' does not exist "
                              "([Coronaconfig]['corona_type'] parameter)")
 
+        # The SCC reference pinhole sits in the opaque part of the Lyot stop, i.e. outside the geometric
+        # pupil. With the mft and regional-sampling propagations, the field in the Lyot plane is only
+        # computed over the geometric pupil (dim_output = 2 * prad) and zero-padded outside, so the
+        # light diffracted there and seen by the pinhole would be missing. The fft propagation evaluates
+        # the field over the full pupil plane array, so we force it when the SCC is used.
+        # Babinet coronagraphs (classiclyot, hlc) stay with mft-babinet.
+        if self.scc and self.prop_apod2lyot != 'mft-babinet':
+            self.prop_apod2lyot = 'fft'
+
         # In the case of the fft propagation, the size of the focal plane is directly linked to the size of
         # the pupil plane and depends on the WL.
         if self.prop_apod2lyot == 'fft':
@@ -211,8 +220,8 @@ class Coronagraph(optsy.OpticalSystem):
             center_pix = self.dim_overpad_pupil / 2 - 0.5
             hole_center_pix = center_pix + self.scc_ref_hole_pos_pix
 
-            if np.hypot(self.scc_ref_hole_pos_pix[0],
-                        self.scc_ref_hole_pos_pix[1]) + self.scc_ref_hole_rad_pix >= self.dim_overpad_pupil / 2:
+            # the Lyot plane array is square: the pinhole fits if it fits along each axis
+            if np.any(np.abs(self.scc_ref_hole_pos_pix) + self.scc_ref_hole_rad_pix >= self.dim_overpad_pupil / 2):
                 raise ValueError("The SCC reference pinhole does not fit in the Lyot plane array: decrease "
                                  "[Coronaconfig]['scc_ref_hole_rad'] or [Coronaconfig]['scc_ref_hole_pos'].")
             # the reference pinhole must sample the light blocked by the Lyot stop, so its center must be
@@ -268,10 +277,20 @@ class Coronagraph(optsy.OpticalSystem):
                 self.BB_direct.append(b)
                 self.norm0_direct.append(c)
 
+                # with the SCC (babinet propagation only, the other modes are switched to fft),
+                # the focal plane -> Lyot plane propagation is computed over the full overpadded
+                # array so that the light outside the geometric pupil, seen by the SCC reference
+                # pinhole, is evaluated. nbres is scaled with dim_output to keep the output at
+                # 1 pupil pixel per pixel.
+                if self.scc:
+                    dim_lyot_output = self.dim_overpad_pupil
+                else:
+                    dim_lyot_output = int(2 * self.prad)
+
                 a, b, c = prop.mft(np.zeros((dim_science_here, dim_science_here)),
                                    real_dim_input=dim_science_here,
-                                   dim_output=int(2 * self.prad),
-                                   nbres=dim_science_here / fpm_sampling_here / lambda_ratio,
+                                   dim_output=dim_lyot_output,
+                                   nbres=dim_science_here / fpm_sampling_here / lambda_ratio * dim_lyot_output / (2 * self.prad),
                                    inverse=True,
                                    norm='ortho',
                                    returnAABB=True,
@@ -429,11 +448,15 @@ class Coronagraph(optsy.OpticalSystem):
                 save_plane_in_fits(dir_save_all_planes, name_plane, np.fft.fftshift(corono_focal_plane * FPmsk))
 
             # Focal plane to Lyot plane
-            lyotplane_before_lyot = prop.fft_choosecenter(corono_focal_plane * FPmsk,
-                                                          inverse=True,
-                                                          center_pos='bb',
-                                                          norm='ortho',
-                                                          dtype_complex=self.dtype_complex)
+            # the fft focal plane array (dim_fp_fft) is generally larger than the Lyot plane array:
+            # we crop the central dim_overpad_pupil part, which covers the full Lyot plane array
+            # including the region outside the geometric pupil where the SCC pinhole can sit
+            lyotplane_before_lyot = crop_or_pad_image(prop.fft_choosecenter(corono_focal_plane * FPmsk,
+                                                                            inverse=True,
+                                                                            center_pos='bb',
+                                                                            norm='ortho',
+                                                                            dtype_complex=self.dtype_complex),
+                                                      self.dim_overpad_pupil)
 
         elif self.prop_apod2lyot == "mft-babinet":
             # Apod plane to focal plane
@@ -486,11 +509,17 @@ class Coronagraph(optsy.OpticalSystem):
                              only_mat_mult=True,
                              dtype_complex=self.dtype_complex), self.dim_overpad_pupil)
             else:
+                # with the SCC, the Lyot plane is computed over the full overpadded array
+                # (see the inverse MFT matrix measurement in __init__)
+                if self.scc:
+                    dim_lyot_output = self.dim_overpad_pupil
+                else:
+                    dim_lyot_output = int(2 * self.prad)
                 lyotplane_before_lyot_central_part = crop_or_pad_image(
                     prop.mft(corono_focal_plane * (1 - FPmsk),
                              real_dim_input=dim_science_here,
-                             dim_output=int(2 * self.prad),
-                             nbres=dim_science_here / fpm_sampling_here / lambda_ratio,
+                             dim_output=dim_lyot_output,
+                             nbres=dim_science_here / fpm_sampling_here / lambda_ratio * dim_lyot_output / (2 * self.prad),
                              inverse=True,
                              norm='ortho',
                              dtype_complex=self.dtype_complex), self.dim_overpad_pupil)
