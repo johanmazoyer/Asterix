@@ -26,7 +26,6 @@ class Pupil(optsy.OpticalSystem):
     def __init__(self, modelconfig, prad=0., PupType=None, angle_rotation=0, Model_local_dir=None, silence=False):
         """
         Initialize a pupil object.
-        TODO: include an SCC Lyot pupil function here !
         TODO: for now pupil .fits are monochromatic but the pupil propagation EF_through
             use wavelength as a parameter
 
