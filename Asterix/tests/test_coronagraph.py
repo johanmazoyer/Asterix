@@ -110,7 +110,7 @@ def test_fqpm_phase_mask():
     assert fqpm[qsize, -qsize] == 0, "Expected zero-quadrant is not zero."
 
 
-def _scc_coronagraph_config(scc, hole_pos=(0.79, 0.), hole_rad=0.03, corona_type="classiclyot"):
+def _scc_coronagraph_config(scc, hole_pos=(0.79, 0.), hole_rad=0.05, corona_type="classiclyot"):
     """Load the test parameter file and return (modelconfig, Coronaconfig) set up for an SCC test."""
     parameter_file_test = os.path.join(Asterix_root, 'tests', "param_file_tests.ini")
     config = read_parameter_file(parameter_file_test)
@@ -121,8 +121,8 @@ def _scc_coronagraph_config(scc, hole_pos=(0.79, 0.), hole_rad=0.03, corona_type
     # Lyot stop radius = 5/8.3 ~ 0.602 of the entrance pupil radius, so that the region
     # r > 0.602 pupil radii (r > 0.5 in Lyot stop diameter units) is blocked by the Lyot
     # stop and can host the SCC reference pinhole. With this small Lyot stop, the Eq. 25
-    # minimum pinhole distance ((3 D_L + d_ref) / 2 ~ 1.52 D_L ~ 1.84 pupil radii) still
-    # fits in the simulated Lyot plane (overpadding factor 2.0).
+    # minimum pinhole distance ((3 D_L + d_ref) / 2 = 1.5 + hole_rad / 2 ~ 1.53 D_L ~ 1.84 pupil
+    # radii) still fits in the simulated Lyot plane (overpadding factor 2.0).
     Coronaconfig.update({"diam_lyot_in_m": 5e-3})
     Coronaconfig.update({"scc": scc})
     Coronaconfig.update({"scc_ref_hole_rad": hole_rad})
@@ -155,7 +155,7 @@ def test_scc_reference_hole_function():
 
 def test_scc_reference_hole_in_lyot_pupil():
     hole_pos = (0.79, 0.)
-    hole_rad = 0.03
+    hole_rad = 0.05
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=hole_pos, hole_rad=hole_rad)
     corono = Coronagraph(modelconfig, Coronaconfig)
     modelconfig_noscc, Coronaconfig_noscc = _scc_coronagraph_config(scc=False, hole_pos=hole_pos, hole_rad=hole_rad)
@@ -189,7 +189,7 @@ def test_scc_reference_hole_in_lyot_pupil():
 
 # hole positions (in Lyot stop diameter units, D_L = 2 * 5e-3 / 8.3e-3 prad here) compliant
 # with Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86):
-# |pos| > (3 D_L + d_ref) / 2 ~ 1.52 D_L (~ 1.84 pupil radii here),
+# |pos| > (3 D_L + d_ref) / 2 = 1.5 + hole_rad / 2 ~ 1.53 D_L (~ 1.84 pupil radii here),
 # and fitting in the simulated Lyot plane (overpadding 2.0 -> r < 1.66 D_L).
 # The fqpm hole is on a diagonal, where the FQPM diffracted lobes are.
 @pytest.mark.parametrize("corona_type,hole_pos", [("classiclyot", (1.58, 0.)), ("fqpm", (1.12, 1.12))])
@@ -296,13 +296,13 @@ def test_scc_eq25_min_distance_warning():
     # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the reference pinhole must be further than
     # (3 D_L + d_ref) / 2 from the optical axis (D_L = Lyot stop diameter, d_ref = pinhole diameter)
     # for the lateral peaks of the image FFT to be separated from the central peak.
-    # With the test Lyot stop (D_L = 2 * 5/8.3 ~ 1.20 pupil radii) and hole_rad = 0.03,
-    # the minimum is ~1.52 D_L (~1.84 pupil radii).
+    # With the test Lyot stop (D_L = 2 * 5/8.3 ~ 1.20 pupil radii, R_L ~ 0.60 pupil radii) and
+    # hole_rad = 0.05 R_L, the minimum is 1.5 + 0.05 / 2 = 1.53 D_L (~1.84 pupil radii).
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(0.79, 0.))
     with pytest.warns(UserWarning, match="Eq. 25"):
         Coronagraph(modelconfig, Coronaconfig)
 
-    # a compliant position (r = 1.58 > 1.52, fits in the Lyot plane) does not warn
+    # a compliant position (r = 1.58 > 1.53, fits in the Lyot plane) does not warn
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(1.58, 0.))
     with warnings.catch_warnings():
         warnings.simplefilter("error")

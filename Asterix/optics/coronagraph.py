@@ -214,10 +214,10 @@ class Coronagraph(optsy.OpticalSystem):
         if self.scc:
             if len(coroconfig["scc_ref_hole_pos"]) != 2:
                 raise ValueError("[Coronaconfig]['scc_ref_hole_pos'] must be a list of 2 floats (x, y).")
-            self.scc_ref_hole_rad_pix = coroconfig["scc_ref_hole_rad"] * self.prad
-            # scc_ref_hole_pos is in units of the Lyot stop diameter D_L (in the Lyot plane,
-            # D_L = 2 * ratio_rad_lyot entrance-pupil radii = 2 * prad * ratio_rad_lyot pixels)
+            # scc_ref_hole_pos is in units of the Lyot stop diameter D_L and scc_ref_hole_rad in
+            # units of the Lyot stop radius.
             self.diam_lyot_pix = 2 * self.prad * ratio_rad_lyot
+            self.scc_ref_hole_rad_pix = coroconfig["scc_ref_hole_rad"] * self.diam_lyot_pix / 2
             self.scc_ref_hole_pos_pix = np.asarray(coroconfig["scc_ref_hole_pos"], dtype=float) * self.diam_lyot_pix
 
             # the optical axis is in between the 4 central pixels of the pupil plane arrays
@@ -232,20 +232,19 @@ class Coronagraph(optsy.OpticalSystem):
             # in the opaque part of the Lyot stop (outside its clear aperture)
             if np.any(self.lyot_pup.pup[..., int(np.round(hole_center_pix[1])),
                                         int(np.round(hole_center_pix[0]))] > 0):
-                raise ValueError("The SCC reference pinhole must be located in the opaque part of the Lyot stop "
-                                 "(outside its clear aperture), so that it samples the light diffracted by the "
-                                 "focal plane mask. Change [Coronaconfig]['scc_ref_hole_pos'] (in units of the "
+                raise ValueError("The SCC reference pinhole must be located outside its clear aperture). Change "
+                                 "[Coronaconfig]['scc_ref_hole_pos'] (in units of the "
                                  "Lyot stop diameter, e.g. above 0.5 for a RoundPup Lyot stop).")
 
-            # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the pinhole must be further than (3 D_L + d_ref) / 2
+            # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the pinhole must be further than (3/2 D_L + r_ref)
             # from the optical axis, with D_L the Lyot stop diameter and d_ref the pinhole diameter.
-            scc_min_sep = 1.5 + coroconfig["scc_ref_hole_rad"] / (2 * ratio_rad_lyot)
+            scc_min_sep = 1.5 + coroconfig["scc_ref_hole_rad"] / 2
             scc_hole_dist = np.hypot(coroconfig["scc_ref_hole_pos"][0], coroconfig["scc_ref_hole_pos"][1])
             if scc_hole_dist <= scc_min_sep:
                 warnings.warn(f"The SCC reference pinhole is at r = {scc_hole_dist:.2f} Lyot-stop diameters "
                               f"from the axis, closer than the minimum (3 D_L + d_ref) / 2 = {scc_min_sep:.2f} "
                               f"(D_L = Lyot stop diameter, "
-                              f"d_ref = pinhole diameter = {coroconfig['scc_ref_hole_rad'] / ratio_rad_lyot:.2f} D_L) "
+                              f"d_ref = pinhole diameter = {coroconfig['scc_ref_hole_rad']:.2f} D_L) "
                               "required by Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86) for the lateral peaks of the "
                               "image FFT to be separated from the central peak. Increase "
                               "[Coronaconfig]['scc_ref_hole_pos'] (and [modelconfig]['overpadding_pupilplane_factor'] "
