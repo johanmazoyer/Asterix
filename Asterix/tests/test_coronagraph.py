@@ -1,4 +1,6 @@
 import os
+import warnings
+
 import numpy as np
 import pytest
 
@@ -108,7 +110,7 @@ def test_fqpm_phase_mask():
     assert fqpm[qsize, -qsize] == 0, "Expected zero-quadrant is not zero."
 
 
-def _scc_coronagraph_config(scc, hole_pos=(0.95, 0.), hole_rad=0.03, corona_type="classiclyot"):
+def _scc_coronagraph_config(scc, hole_pos=(0.79, 0.), hole_rad=0.03, corona_type="classiclyot"):
     """Load the test parameter file and return (modelconfig, Coronaconfig) set up for an SCC test."""
     parameter_file_test = os.path.join(Asterix_root, 'tests', "param_file_tests.ini")
     config = read_parameter_file(parameter_file_test)
@@ -116,9 +118,12 @@ def _scc_coronagraph_config(scc, hole_pos=(0.95, 0.), hole_rad=0.03, corona_type
     Coronaconfig = config["Coronaconfig"]
     Coronaconfig.update({"filename_instr_apod": "RoundPup"})
     Coronaconfig.update({"corona_type": corona_type})
-    # Lyot stop radius = 7.5/8.3 ~ 0.904 of the entrance pupil radius, so that the annulus
-    # 0.904-1.0 is blocked by the Lyot stop and can host the SCC reference pinhole
-    Coronaconfig.update({"diam_lyot_in_m": 7.5e-3})
+    # Lyot stop radius = 5/8.3 ~ 0.602 of the entrance pupil radius, so that the region
+    # r > 0.602 pupil radii (r > 0.5 in Lyot stop diameter units) is blocked by the Lyot
+    # stop and can host the SCC reference pinhole. With this small Lyot stop, the Eq. 25
+    # minimum pinhole distance ((3 D_L + d_ref) / 2 ~ 1.52 D_L ~ 1.84 pupil radii) still
+    # fits in the simulated Lyot plane (overpadding factor 2.0).
+    Coronaconfig.update({"diam_lyot_in_m": 5e-3})
     Coronaconfig.update({"scc": scc})
     Coronaconfig.update({"scc_ref_hole_rad": hole_rad})
     Coronaconfig.update({"scc_ref_hole_pos": list(hole_pos)})
@@ -149,7 +154,7 @@ def test_scc_reference_hole_function():
 
 
 def test_scc_reference_hole_in_lyot_pupil():
-    hole_pos = (0.95, 0.)
+    hole_pos = (0.79, 0.)
     hole_rad = 0.03
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=hole_pos, hole_rad=hole_rad)
     corono = Coronagraph(modelconfig, Coronaconfig)
@@ -169,65 +174,97 @@ def test_scc_reference_hole_in_lyot_pupil():
     assert np.isclose(np.sum(diff), np.pi * corono.scc_ref_hole_rad_pix**2, rtol=0.05)
     assert np.max(corono.lyot_pup.pup) <= 1., "Lyot stop transmission must be capped at 1."
 
-    # the hole is centered at the requested position (in pixels, from the optical axis)
+    # the hole is centered at the requested position (in pixels, from the optical axis):
+    # scc_ref_hole_pos is in units of the Lyot stop diameter D_L = 2 * (diam_lyot_in_m / diam_pup_in_m) prad
     dim = corono.dim_overpad_pupil
     yy, xx = np.mgrid[0:dim, 0:dim]
     center = dim / 2 - 0.5
+    diam_lyot_pix = 2 * corono.prad * Coronaconfig["diam_lyot_in_m"] / modelconfig["diam_pup_in_m"]
+    assert np.allclose(corono.scc_ref_hole_pos_pix, np.asarray(hole_pos) * diam_lyot_pix)
     cy = np.sum(yy * hole) / np.sum(hole)
     cx = np.sum(xx * hole) / np.sum(hole)
-    assert np.isclose(cy, center + hole_pos[1] * corono.prad, atol=0.2)
-    assert np.isclose(cx, center + hole_pos[0] * corono.prad, atol=0.2)
+    assert np.isclose(cy, center + hole_pos[1] * diam_lyot_pix, atol=0.2)
+    assert np.isclose(cx, center + hole_pos[0] * diam_lyot_pix, atol=0.2)
 
 
-def test_scc_interference_fringes():
+# hole positions (in Lyot stop diameter units, D_L = 2 * 5e-3 / 8.3e-3 prad here) compliant
+# with Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86):
+# |pos| > (3 D_L + d_ref) / 2 ~ 1.52 D_L (~ 1.84 pupil radii here),
+# and fitting in the simulated Lyot plane (overpadding 2.0 -> r < 1.66 D_L).
+# The fqpm hole is on a diagonal, where the FQPM diffracted lobes are.
+@pytest.mark.parametrize("corona_type,hole_pos", [("classiclyot", (1.58, 0.)), ("fqpm", (1.12, 1.12))])
+def test_scc_interference_fringes(corona_type, hole_pos):
     # With the SCC, the science focal plane electric field is the sum of the coronagraphic field
     # and of the reference wave transmitted by the pinhole: I_scc = |E_coro + E_ref|^2
-    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True)
+    # The fqpm case uses a perfect coronagraph: the reference pinhole must then sample the light
+    # diffracted by the FPM outside the geometric pupil (here on a diagonal, where the FQPM lobes
+    # are), otherwise there is no reference wave and no fringes.
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=hole_pos, corona_type=corona_type)
     corono = Coronagraph(modelconfig, Coronaconfig)
-    EF_scc = corono.todetector(entrance_EF=1., in_contrast=False)
+
+    hole = corono.scc_ref_hole > 0
+
+    # with a flat wavefront, the field transmitted by the reference pinhole (after the Lyot stop)
+    # must be nonzero with pinhole_scc="on": the perfect-coronagraph subtraction must not remove the
+    # reference wave. With pinhole_scc="off" the pinhole is closed and the field there is exactly zero.
+    EF_flat_on = corono.EF_through(entrance_EF=1., pinhole_scc="on")
+    EF_flat_off = corono.EF_through(entrance_EF=1., pinhole_scc="off")
+    assert np.max(np.abs(EF_flat_on[hole])) > 1e-6, \
+        "The perfect-coronagraph subtraction removes the SCC reference wave transmitted by the pinhole."
+    assert np.max(np.abs(EF_flat_off[hole])) == 0, "pinhole_scc='off' did not close the reference pinhole."
+
+    # slightly aberrated entrance, so that even a perfect coronagraph has a residual field
+    dim = corono.dim_overpad_pupil
+    yy, xx = np.mgrid[0:dim, 0:dim]
+    rr = np.hypot(xx - (dim / 2 - 0.5), yy - (dim / 2 - 0.5))
+    entrance_EF = np.exp(1j * 0.5 * np.exp(-(rr / (0.7 * corono.prad))**2))
+
+    # measure with and without the pinhole on the same coronagraph, without touching lyot_pup.pup
+    EF_scc = corono.todetector(entrance_EF=entrance_EF, in_contrast=False, pinhole_scc="on")
+    EF_coro = corono.todetector(entrance_EF=entrance_EF, in_contrast=False, pinhole_scc="off")
+    # the default (pinhole_scc=None) is the choice made at initialization, here "on"
+    assert np.allclose(corono.todetector(entrance_EF=entrance_EF, in_contrast=False), EF_scc)
+    # reference wave transmitted by the pinhole alone
+    EF_ref = EF_scc - EF_coro
+    assert np.max(np.abs(EF_ref)) > 0, "No reference wave transmitted by the SCC pinhole."
+
     I_scc = np.abs(EF_scc)**2
-
-    modelconfig_noscc, Coronaconfig_noscc = _scc_coronagraph_config(scc=False)
-    corono_noscc = Coronagraph(modelconfig_noscc, Coronaconfig_noscc)
-    EF_coro = corono_noscc.todetector(entrance_EF=1., in_contrast=False)
     I_coro = np.abs(EF_coro)**2
-
-    # reference wave alone: propagate with a Lyot stop reduced to the reference pinhole
-    saved_pup = corono.lyot_pup.pup
-    corono.lyot_pup.pup = corono.scc_ref_hole.copy()
-    EF_ref = corono.todetector(entrance_EF=1., in_contrast=False)
-    corono.lyot_pup.pup = saved_pup
 
     # the SCC image is exactly the coherent sum of both fields
     assert np.allclose(I_scc, np.abs(EF_coro + EF_ref)**2, rtol=1e-6, atol=1e-12), \
         "SCC image is not the interference of the coronagraphic field with the reference wave."
 
     # the interference (cross) term creates fringes at the lateral frequency set by the pinhole position:
-    # a pinhole at x0 pixels from the axis in the Lyot plane creates fringes of frequency
-    # x0 / (2 * prad * Science_sampling) cycles per pixel in the science focal plane
+    # a pinhole at (x0, y0) pixels from the axis in the Lyot plane creates fringes of frequency
+    # (x0, y0) / (2 * prad * Science_sampling) cycles per pixel in the science focal plane
     cross_term = I_scc - I_coro - np.abs(EF_ref)**2
     assert np.max(np.abs(cross_term)) > 0, "No interference fringes in the SCC image."
 
     dimS = corono.dimScience
     center = dimS // 2
     F = np.abs(np.fft.fftshift(np.fft.fft2(cross_term)))
-    x0_pix = corono.scc_ref_hole_pos_pix[0]
-    kbin = int(np.round(x0_pix / (2 * corono.prad * corono.Science_sampling) * dimS))
-    assert kbin > 0
+    kx = int(np.round(corono.scc_ref_hole_pos_pix[0] / (2 * corono.prad * corono.Science_sampling) * dimS))
+    ky = int(np.round(corono.scc_ref_hole_pos_pix[1] / (2 * corono.prad * corono.Science_sampling) * dimS))
+    assert kx != 0 or ky != 0
     median_F = np.median(F)
-    assert F[center, center + kbin] > 100 * median_F and F[center, center - kbin] > 100 * median_F, \
+    # the peak can be spread over a few bins around the expected frequency (finite pinhole size)
+    assert F[center + ky - 3:center + ky + 4, center + kx - 3:center + kx + 4].max() > 100 * median_F, \
         "No fringe peak at the expected lateral frequency in the FFT of the SCC cross term."
+    assert F[center - ky - 3:center - ky + 4, center - kx - 3:center - kx + 4].max() > 100 * median_F, \
+        "No fringe peak at the expected negative lateral frequency in the FFT of the SCC cross term."
 
 
 def test_scc_errors():
     # the reference pinhole must be in the opaque part of the Lyot stop
-    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(0.5, 0.))
+    # (0.4 D_L = 0.48 pupil radii < 0.602 = Lyot stop radius here)
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(0.4, 0.))
     with pytest.raises(ValueError):
         Coronagraph(modelconfig, Coronaconfig)
 
     # the pinhole position must be a (x, y) pair
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True)
-    Coronaconfig.update({"scc_ref_hole_pos": [0.95]})
+    Coronaconfig.update({"scc_ref_hole_pos": [0.8]})
     with pytest.raises(ValueError):
         Coronagraph(modelconfig, Coronaconfig)
 
@@ -240,4 +277,33 @@ def test_scc_errors():
     modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, corona_type="perfect")
     modelconfig.update({"grey_pupils": False})
     with pytest.raises(ValueError):
+        Coronagraph(modelconfig, Coronaconfig)
+
+    # pinhole_scc="on" at propagation time requires the coronagraph to be initialized with scc=True
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=False)
+    corono_noscc = Coronagraph(modelconfig, Coronaconfig)
+    with pytest.raises(ValueError):
+        corono_noscc.EF_through(entrance_EF=1., pinhole_scc="on")
+
+    # invalid scc value at propagation time
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True)
+    corono = Coronagraph(modelconfig, Coronaconfig)
+    with pytest.raises(ValueError):
+        corono.EF_through(entrance_EF=1., pinhole_scc="banana")
+
+
+def test_scc_eq25_min_distance_warning():
+    # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the reference pinhole must be further than
+    # (3 D_L + d_ref) / 2 from the optical axis (D_L = Lyot stop diameter, d_ref = pinhole diameter)
+    # for the lateral peaks of the image FFT to be separated from the central peak.
+    # With the test Lyot stop (D_L = 2 * 5/8.3 ~ 1.20 pupil radii) and hole_rad = 0.03,
+    # the minimum is ~1.52 D_L (~1.84 pupil radii).
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(0.79, 0.))
+    with pytest.warns(UserWarning, match="Eq. 25"):
+        Coronagraph(modelconfig, Coronaconfig)
+
+    # a compliant position (r = 1.58 > 1.52, fits in the Lyot plane) does not warn
+    modelconfig, Coronaconfig = _scc_coronagraph_config(scc=True, hole_pos=(1.58, 0.))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         Coronagraph(modelconfig, Coronaconfig)

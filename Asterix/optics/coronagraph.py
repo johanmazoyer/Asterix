@@ -1,4 +1,5 @@
 import os
+import warnings
 import numpy as np
 
 from Asterix.utils import save_plane_in_fits, crop_or_pad_image, rebin
@@ -214,7 +215,10 @@ class Coronagraph(optsy.OpticalSystem):
             if len(coroconfig["scc_ref_hole_pos"]) != 2:
                 raise ValueError("[Coronaconfig]['scc_ref_hole_pos'] must be a list of 2 floats (x, y).")
             self.scc_ref_hole_rad_pix = coroconfig["scc_ref_hole_rad"] * self.prad
-            self.scc_ref_hole_pos_pix = np.asarray(coroconfig["scc_ref_hole_pos"], dtype=float) * self.prad
+            # scc_ref_hole_pos is in units of the Lyot stop diameter D_L (in the Lyot plane,
+            # D_L = 2 * ratio_rad_lyot entrance-pupil radii = 2 * prad * ratio_rad_lyot pixels)
+            self.diam_lyot_pix = 2 * self.prad * ratio_rad_lyot
+            self.scc_ref_hole_pos_pix = np.asarray(coroconfig["scc_ref_hole_pos"], dtype=float) * self.diam_lyot_pix
 
             # the optical axis is in between the 4 central pixels of the pupil plane arrays
             center_pix = self.dim_overpad_pupil / 2 - 0.5
@@ -231,8 +235,21 @@ class Coronagraph(optsy.OpticalSystem):
                 raise ValueError("The SCC reference pinhole must be located in the opaque part of the Lyot stop "
                                  "(outside its clear aperture), so that it samples the light diffracted by the "
                                  "focal plane mask. Change [Coronaconfig]['scc_ref_hole_pos'] (in units of the "
-                                 "entrance pupil radius, e.g. between diam_lyot_in_m/2 and diam_pup_in_m/2 for a "
-                                 "RoundPup Lyot stop).")
+                                 "Lyot stop diameter, e.g. above 0.5 for a RoundPup Lyot stop).")
+
+            # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the pinhole must be further than (3 D_L + d_ref) / 2
+            # from the optical axis, with D_L the Lyot stop diameter and d_ref the pinhole diameter.
+            scc_min_sep = 1.5 + coroconfig["scc_ref_hole_rad"] / (2 * ratio_rad_lyot)
+            scc_hole_dist = np.hypot(coroconfig["scc_ref_hole_pos"][0], coroconfig["scc_ref_hole_pos"][1])
+            if scc_hole_dist <= scc_min_sep:
+                warnings.warn(f"The SCC reference pinhole is at r = {scc_hole_dist:.2f} Lyot-stop diameters "
+                              f"from the axis, closer than the minimum (3 D_L + d_ref) / 2 = {scc_min_sep:.2f} "
+                              f"(D_L = Lyot stop diameter, "
+                              f"d_ref = pinhole diameter = {coroconfig['scc_ref_hole_rad'] / ratio_rad_lyot:.2f} D_L) "
+                              "required by Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86) for the lateral peaks of the "
+                              "image FFT to be separated from the central peak. Increase "
+                              "[Coronaconfig]['scc_ref_hole_pos'] (and [modelconfig]['overpadding_pupilplane_factor'] "
+                              "if the pinhole no longer fits in the simulated Lyot plane).")
 
             self.scc_ref_hole = scc_reference_hole(self.dim_overpad_pupil,
                                                      self.scc_ref_hole_rad_pix,
@@ -330,17 +347,21 @@ class Coronagraph(optsy.OpticalSystem):
 
                 # do a propagation once with self.perfect_Lyot_pupil = 0 to
                 # measure the Lyot pupil that will be removed after
+                # With the SCC, this measurement is done without the reference pinhole
+                # otherwise the reference wave transmitted by the pinhole would be subtracted as well.
                 self.perfect_Lyot_pupil = [0] * self.nb_wav
                 for i, wave_here in enumerate(self.wav_vec):
                     self.perfect_Lyot_pupil[i] = self.EF_through(
-                        entrance_EF=pup_for_perfect_coro.EF_through(wavelength=wave_here), wavelength=wave_here)
+                        entrance_EF=pup_for_perfect_coro.EF_through(wavelength=wave_here),
+                        wavelength=wave_here,
+                        pinhole_scc="off")
             else:
                 # In this case we have a coronagraph entrance pupil.
                 # Do a propagation once with self.perfect_Lyot_pupil = 0 to
                 # measure the Lyot pupil that will be removed after.
                 self.perfect_Lyot_pupil = [0] * self.nb_wav
                 for i, wave_here in enumerate(self.wav_vec):
-                    self.perfect_Lyot_pupil[i] = self.EF_through(wavelength=wave_here)
+                    self.perfect_Lyot_pupil[i] = self.EF_through(wavelength=wave_here, pinhole_scc="off")
 
         # Initialize the max and sum of PSFs for the normalization to contrast
         self.measure_normalization()
@@ -351,6 +372,7 @@ class Coronagraph(optsy.OpticalSystem):
                    noFPM=False,
                    EF_aberrations_introduced_in_LS=1.,
                    dir_save_all_planes=None,
+                   pinhole_scc=None,
                    **kwargs):
         """Propagate the electric field from the apodizer plane before the
         apodizer pupil to the Lyot plane after the Lyot pupil.
@@ -375,6 +397,12 @@ class Coronagraph(optsy.OpticalSystem):
         dir_save_all_planes : string or None, default None
             If not None, absolute directory to save all planes in fits for debugging purposes.
             This can generate a lot of fits especially if in a loop, use with caution.
+        pinhole_scc : None, "on", "off" or bool, default None
+            Whether the SCC reference pinhole is open during this propagation. If None (default),
+            use the choice made at initialization ([Coronaconfig]['scc']). With "off", the Lyot
+            stop is applied without the reference pinhole.
+            "on" requires the coronagraph to have been initialized with scc=True.
+            This keyword is forwarded by todetector() and todetector_intensity().
 
         Returns
         --------
@@ -387,6 +415,22 @@ class Coronagraph(optsy.OpticalSystem):
 
         if wavelength is None:
             wavelength = self.wavelength_0
+
+        # resolve the pinhole_scc keyword: None -> the choice made at initialization
+        if pinhole_scc is None:
+            pinhole_scc = self.scc
+        elif isinstance(pinhole_scc, str):
+            if pinhole_scc.lower() == "on":
+                pinhole_scc = True
+            elif pinhole_scc.lower() == "off":
+                pinhole_scc = False
+            else:
+                raise ValueError(f"pinhole_scc must be None, 'on' or 'off' (or a boolean), got '{pinhole_scc}'")
+        if not isinstance(pinhole_scc, (bool, np.bool_)):
+            raise ValueError(f"pinhole_scc must be None, 'on' or 'off' (or a boolean), got {pinhole_scc}")
+        if pinhole_scc and not self.scc:
+            raise ValueError("pinhole_scc='on' was requested but this coronagraph was initialized with "
+                             "[Coronaconfig]['scc'] = False: the SCC reference pinhole is not defined.")
 
         if dir_save_all_planes is not None:
             name_plane = 'EF_PP_before_apod' + f'_wl{int(wavelength * 1e9)}'
@@ -622,7 +666,16 @@ class Coronagraph(optsy.OpticalSystem):
         lyotplane_before_lyot *= EF_aberrations_introduced_in_LS
 
         # Field after filtering by Lyot stop
-        lyotplane_after_lyot = self.lyot_pup.EF_through(entrance_EF=lyotplane_before_lyot, wavelength=wavelength)
+        if self.scc and not pinhole_scc:
+            # pinhole_scc="off": apply the Lyot stop without the SCC reference pinhole.
+            lyot_stop = self.lyot_pup.pup
+            if lyot_stop.ndim == 3:
+                lyot_stop = lyot_stop[self.wav_vec.tolist().index(wavelength)]
+            lyot_stop = np.clip(lyot_stop - self.scc_ref_hole, 0., 1.)
+            lyotplane_after_lyot = lyotplane_before_lyot * lyot_stop
+        else:
+            # Lyot stop including the SCC reference pinhole (if the coronagraph has one)
+            lyotplane_after_lyot = self.lyot_pup.EF_through(entrance_EF=lyotplane_before_lyot, wavelength=wavelength)
 
         if self.perfect_coro & (not noFPM):
             lyotplane_after_lyot = lyotplane_after_lyot - self.perfect_Lyot_pupil[self.wav_vec.tolist().index(
