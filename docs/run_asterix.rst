@@ -211,7 +211,7 @@ Self-Coherent Camera (SCC, Baudoz et al. 2006):
     - ``scc_ref_hole_rad`` : float, radius of the SCC reference pinhole, in units of the Lyot stop radius.
     - ``scc_ref_hole_pos`` : list of 2 floats (x, y), position of the center of the SCC reference pinhole, in units of the Lyot stop diameter D_L. Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86) requires ``|scc_ref_hole_pos| > 1.5 + scc_ref_hole_rad`` in units of D_L, so that the lateral peaks of the Fourier transform of the science image are separated from the central peak; a warning is issued if this is not satisfied. This typically requires a large ['overpadding_pupilplane_factor'] (e.g. 3.5).
 
-    At propagation time, ``EF_through`` (and therefore ``todetector`` and ``todetector_intensity``) accepts a ``pinhole_scc`` keyword set to ``"on"`` or ``"off"`` to open or close the reference pinhole without modifying the Lyot stop (default: the ``scc`` value chosen in the parameter file). This makes it easy to measure the reference wave alone, e.g. ``EF_ref = testbed.todetector(pinhole_scc="on") - testbed.todetector(pinhole_scc="off")``.
+    At propagation time, ``EF_through`` (and therefore ``todetector`` and ``todetector_intensity``) accepts a ``pinhole_scc`` keyword set to ``"on"`` or ``"off"`` to open or close the reference pinhole without modifying the Lyot stop. The default is ``"off"``: the pinhole is only opened knowingly with ``pinhole_scc="on"``. This makes it easy to measure the reference wave alone, e.g. ``EF_ref = testbed.todetector(pinhole_scc="on") - testbed.todetector(pinhole_scc="off")``.
 
 
 [Estimationconfig]

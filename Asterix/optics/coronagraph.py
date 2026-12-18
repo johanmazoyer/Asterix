@@ -121,12 +121,10 @@ class Coronagraph(optsy.OpticalSystem):
             raise ValueError(f"The requested coronagraph mode '{self.corona_type}' does not exist "
                              "([Coronaconfig]['corona_type'] parameter)")
 
-        # The SCC reference pinhole sits in the opaque part of the Lyot stop, i.e. outside the geometric
-        # pupil. With the mft and regional-sampling propagations, the field in the Lyot plane is only
-        # computed over the geometric pupil (dim_output = 2 * prad) and zero-padded outside, so the
-        # light diffracted there and seen by the pinhole would be missing. The fft propagation evaluates
-        # the field over the full pupil plane array, so we force it when the SCC is used.
-        # Babinet coronagraphs (classiclyot, hlc) stay with mft-babinet.
+        # In case of the mft and regional-sampling propagations, the field in the Lyot plane is only
+        # computed over the geometric pupil and zero-padded outside, so the light diffracted there and seen by
+        # the pinhole would be missing if SCC is used. We therefore force fft propagation in that case.
+        # Babinet coronagraphs (classiclyot, hlc) stay with mft-babinet and is adapted to the SCC.
         if self.scc and self.prop_apod2lyot != 'mft-babinet':
             self.prop_apod2lyot = 'fft'
 
@@ -207,10 +205,7 @@ class Coronagraph(optsy.OpticalSystem):
         self.string_os += '_LS' + self.lyot_pup.string_os
 
         # Self-Coherent Camera (SCC, Baudoz et al. 2006): we add a small reference pinhole in the
-        # opaque part of the Lyot stop. The light diffracted out of the geometric pupil by the focal
-        # plane mask and transmitted by this pinhole acts as a reference wave in the science focal
-        # plane, interfering with the coronagraphic residual electric field to create fringes that
-        # encode the complex electric field.
+        # the Lyot stop to create fringes that encode the complex electric field.
         if self.scc:
             if len(coroconfig["scc_ref_hole_pos"]) != 2:
                 raise ValueError("[Coronaconfig]['scc_ref_hole_pos'] must be a list of 2 floats (x, y).")
@@ -236,8 +231,7 @@ class Coronagraph(optsy.OpticalSystem):
                                  "[Coronaconfig]['scc_ref_hole_pos'] (in units of the "
                                  "Lyot stop diameter, e.g. above 0.5 for a RoundPup Lyot stop).")
 
-            # Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86): the pinhole must be further than (3/2 D_L + r_ref)
-            # from the optical axis, with D_L the Lyot stop diameter and d_ref the pinhole diameter.
+            # Eq. 25 of Mazoyer et al. 2013: the pinhole must be further than (3/2 D_L + r_ref) from the optical axis
             scc_min_sep = 1.5 + coroconfig["scc_ref_hole_rad"] / 2
             scc_hole_dist = np.hypot(coroconfig["scc_ref_hole_pos"][0], coroconfig["scc_ref_hole_pos"][1])
             if scc_hole_dist <= scc_min_sep:
@@ -352,15 +346,14 @@ class Coronagraph(optsy.OpticalSystem):
                 for i, wave_here in enumerate(self.wav_vec):
                     self.perfect_Lyot_pupil[i] = self.EF_through(
                         entrance_EF=pup_for_perfect_coro.EF_through(wavelength=wave_here),
-                        wavelength=wave_here,
-                        pinhole_scc="off")
+                        wavelength=wave_here)
             else:
                 # In this case we have a coronagraph entrance pupil.
                 # Do a propagation once with self.perfect_Lyot_pupil = 0 to
                 # measure the Lyot pupil that will be removed after.
                 self.perfect_Lyot_pupil = [0] * self.nb_wav
                 for i, wave_here in enumerate(self.wav_vec):
-                    self.perfect_Lyot_pupil[i] = self.EF_through(wavelength=wave_here, pinhole_scc="off")
+                    self.perfect_Lyot_pupil[i] = self.EF_through(wavelength=wave_here)
 
         # Initialize the max and sum of PSFs for the normalization to contrast
         self.measure_normalization()
@@ -371,7 +364,7 @@ class Coronagraph(optsy.OpticalSystem):
                    noFPM=False,
                    EF_aberrations_introduced_in_LS=1.,
                    dir_save_all_planes=None,
-                   pinhole_scc=None,
+                   pinhole_scc="off",
                    **kwargs):
         """Propagate the electric field from the apodizer plane before the
         apodizer pupil to the Lyot plane after the Lyot pupil.
@@ -396,10 +389,9 @@ class Coronagraph(optsy.OpticalSystem):
         dir_save_all_planes : string or None, default None
             If not None, absolute directory to save all planes in fits for debugging purposes.
             This can generate a lot of fits especially if in a loop, use with caution.
-        pinhole_scc : None, "on", "off" or bool, default None
-            Whether the SCC reference pinhole is open during this propagation. If None (default),
-            use the choice made at initialization ([Coronaconfig]['scc']). With "off", the Lyot
-            stop is applied without the reference pinhole.
+        pinhole_scc : "on", "off" or bool, default "off"
+            Whether the SCC reference pinhole is open during this propagation. The default
+            "off" applies the Lyot stop without the reference pinhole.
             "on" requires the coronagraph to have been initialized with scc=True.
             This keyword is forwarded by todetector() and todetector_intensity().
 
@@ -415,18 +407,16 @@ class Coronagraph(optsy.OpticalSystem):
         if wavelength is None:
             wavelength = self.wavelength_0
 
-        # resolve the pinhole_scc keyword: None -> the choice made at initialization
-        if pinhole_scc is None:
-            pinhole_scc = self.scc
-        elif isinstance(pinhole_scc, str):
+        # resolve the pinhole_scc keyword: default "off", the pinhole is only opened with "on"
+        if isinstance(pinhole_scc, str):
             if pinhole_scc.lower() == "on":
                 pinhole_scc = True
             elif pinhole_scc.lower() == "off":
                 pinhole_scc = False
             else:
-                raise ValueError(f"pinhole_scc must be None, 'on' or 'off' (or a boolean), got '{pinhole_scc}'")
+                raise ValueError(f"pinhole_scc must be 'on' or 'off' (or a boolean), got '{pinhole_scc}'")
         if not isinstance(pinhole_scc, (bool, np.bool_)):
-            raise ValueError(f"pinhole_scc must be None, 'on' or 'off' (or a boolean), got {pinhole_scc}")
+            raise ValueError(f"pinhole_scc must be 'on' or 'off' (or a boolean), got {pinhole_scc}")
         if pinhole_scc and not self.scc:
             raise ValueError("pinhole_scc='on' was requested but this coronagraph was initialized with "
                              "[Coronaconfig]['scc'] = False: the SCC reference pinhole is not defined.")

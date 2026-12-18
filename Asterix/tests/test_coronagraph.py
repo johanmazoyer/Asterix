@@ -222,8 +222,8 @@ def test_scc_interference_fringes(corona_type, hole_pos):
     # measure with and without the pinhole on the same coronagraph, without touching lyot_pup.pup
     EF_scc = corono.todetector(entrance_EF=entrance_EF, in_contrast=False, pinhole_scc="on")
     EF_coro = corono.todetector(entrance_EF=entrance_EF, in_contrast=False, pinhole_scc="off")
-    # the default (pinhole_scc=None) is the choice made at initialization, here "on"
-    assert np.allclose(corono.todetector(entrance_EF=entrance_EF, in_contrast=False), EF_scc)
+    # the default (pinhole_scc="off") closes the reference pinhole
+    assert np.allclose(corono.todetector(entrance_EF=entrance_EF, in_contrast=False), EF_coro)
     # reference wave transmitted by the pinhole alone
     EF_ref = EF_scc - EF_coro
     assert np.max(np.abs(EF_ref)) > 0, "No reference wave transmitted by the SCC pinhole."
@@ -290,6 +290,10 @@ def test_scc_errors():
     corono = Coronagraph(modelconfig, Coronaconfig)
     with pytest.raises(ValueError):
         corono.EF_through(entrance_EF=1., pinhole_scc="banana")
+
+    # pinhole_scc=None is not allowed: the pinhole state must be chosen explicitly
+    with pytest.raises(ValueError):
+        corono.EF_through(entrance_EF=1., pinhole_scc=None)
 
 
 def test_scc_eq25_min_distance_warning():
