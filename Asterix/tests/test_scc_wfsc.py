@@ -55,8 +55,9 @@ def _scc_fqpm_config(mode, matrix_mode='synthetic'):
             'corona_type': 'fqpm',
             'diam_lyot_in_m': 5e-3,
             'scc': True,
-            'scc_ref_hole_rad': .1,
-            'scc_ref_hole_pos': [1.12, 1.12],
+            'scc_ref_diam': .1,
+            'scc_ref_separation': 1.5839,
+            'scc_ref_pos_angle': 45,
         },
         NewEstimationconfig={
             'estimation': mode,

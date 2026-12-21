@@ -185,8 +185,8 @@ Currenlty not available
 SCC Estimation
 +++++++++++++++++++++++
 The SCC (Self-Coherent Camera) can be simulated as an optical element: setting ``scc = True`` in ``[Coronaconfig]``
-adds a reference pinhole in the opaque part of the Lyot stop (see ``scc_ref_hole_rad`` and ``scc_ref_hole_pos``),
-which produces interference fringes in the science focal plane.
+adds a reference pinhole in the opaque part of the Lyot stop (see ``scc_ref_diam``, ``scc_ref_separation`` and
+``scc_ref_pos_angle``), which produces interference fringes in the science focal plane.
 
 Two estimators are available:
 
