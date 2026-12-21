@@ -795,8 +795,6 @@ def scc_extract_sideband(differential_intensity,
         radius = radius * scale
 
     shape = differential_intensity.shape
-    fft_center = np.asarray(shape, dtype=float) // 2
-    window_center = fft_center + sideband * center
 
     window = tukey_window(shape, sideband * center, radius, fraction=tukey_fraction)
 
@@ -826,11 +824,11 @@ def scc_extract_sideband(differential_intensity,
 
 
 def scc_classical_measure_from_intensity(image_on,
-                                     coronagraph,
-                                     wavelength=None,
-                                     sideband_radius=None,
-                                     tukey_fraction=0.05,
-                                     sideband="plus"):
+                                         coronagraph,
+                                         wavelength=None,
+                                         sideband_radius=None,
+                                         tukey_fraction=0.05,
+                                         sideband="plus"):
     """Extract a complex SCC measurement from an on-pinhole image only.
 
     The Tukey window isolates the selected lateral OTF lobe. The lobe is then
@@ -918,11 +916,11 @@ def scc_estimate_from_fields(fields_on,
     mode = str(mode).lower()
     if mode in ("scc_classical",):
         return scc_classical_measure_from_intensity(np.abs(fields_on)**2,
-                                                coronagraph,
-                                                wavelength=wavelength,
-                                                sideband_radius=sideband_radius,
-                                                tukey_fraction=tukey_fraction,
-                                                sideband=sideband)
+                                                    coronagraph,
+                                                    wavelength=wavelength,
+                                                    sideband_radius=sideband_radius,
+                                                    tukey_fraction=tukey_fraction,
+                                                    sideband=sideband)
 
     fields_off = np.asarray(fields_off)
     if fields_on.shape != fields_off.shape or fields_on.ndim != 2:
