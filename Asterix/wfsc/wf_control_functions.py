@@ -11,7 +11,29 @@ from astropy.io import fits
 
 from Asterix.utils import resizing, crop_or_pad_image, save_plane_in_fits, progress, from_param_to_header
 import Asterix.optics.propagation_functions as prop
-from Asterix.optics import OpticalSystem, DeformableMirror, Testbed
+from Asterix.optics import OpticalSystem, DeformableMirror, Testbed, Coronagraph
+import Asterix.wfsc.wf_sensing_functions as wfs
+
+
+def check_matrix_mode(technique, matrix_mode):
+    """Validate the interaction matrix calibration mode for an estimation technique.
+
+    ``synthetic`` uses the perfect model electric field in the matrix and is
+    available for all techniques except ``scc_classical``. ``empirical`` pushes the
+    modes on the DMs, simulates SCC probe acquisitions and runs the estimator,
+    as on a real instrument; it is only available for SCC techniques.
+    """
+    matrix_mode = str(matrix_mode).lower()
+    technique = str(technique).lower()
+    if matrix_mode not in ("synthetic", "empirical"):
+        raise ValueError(f"Unknown matrix mode '{matrix_mode}'. Use 'synthetic' or 'empirical'.")
+    if matrix_mode == "empirical" and not wfs.is_scc_estimator(technique):
+        raise ValueError(f"matrix_mode='empirical' is only available for SCC estimation, not for '{technique}'.")
+    if matrix_mode == "synthetic" and technique == "scc_classical":
+        raise ValueError("matrix_mode='synthetic' is not available for scc_classical estimation: "
+                         "the Tukey measurement requires simulated on-pinhole acquisitions. "
+                         "Use matrix_mode='empirical'.")
+    return matrix_mode
 
 
 def create_interaction_matrix(testbed: Testbed,
@@ -24,7 +46,9 @@ def create_interaction_matrix(testbed: Testbed,
                               wav_vec_estim=None,
                               dir_save_all_planes=None,
                               silence=False,
-                              visu=False):
+                              visu=False,
+                              estimator=None,
+                              matrix_mode='synthetic'):
     """Create the jacobian matrix for Electric Field Conjugation. The Matrix is
     not limited to the DH size but to the whole FP [dimEstim, dimEstim]. First
     half is real part, second half is imag part.
@@ -71,6 +95,15 @@ def create_interaction_matrix(testbed: Testbed,
         Whether to silence print outputs.
     visu : bool default false
         if true show the focal plane intensity in 2D for each mode
+    estimator : Estimator, optional
+        Estimator providing the estimation technique and the SCC measurement
+        configuration. Required for ``matrix_mode='empirical'``; also used to
+        label the matrix files with the estimation technique.
+    matrix_mode : {"synthetic", "empirical"}, optional
+        ``synthetic`` (default) uses the perfect model electric field in the
+        matrix, except for ``scc_classical`` which requires ``empirical``.
+        ``empirical`` simulates SCC probe acquisitions and runs the estimator,
+        as on a real instrument (SCC techniques only).
 
     Returns
     --------
@@ -95,6 +128,13 @@ def create_interaction_matrix(testbed: Testbed,
     if wav_vec_estim is None:
         wav_vec_estim = np.array([testbed.wavelength_0])
 
+    if estimator is None:
+        if str(matrix_mode).lower() != 'synthetic':
+            raise ValueError("matrix_mode='empirical' requires an estimator.")
+        matrix_mode = 'synthetic'
+    else:
+        matrix_mode = check_matrix_mode(estimator.technique, matrix_mode)
+
     return_matrix = []
 
     for wave_i in wav_vec_estim:
@@ -110,7 +150,9 @@ def create_interaction_matrix(testbed: Testbed,
                 SmallPhaseHypEFC=SmallPhaseHypEFC,
                 dir_save_all_planes=dir_save_all_planes,
                 silence=silence,
-                visu=visu))
+                visu=visu,
+                estimator=estimator,
+                matrix_mode=matrix_mode))
     return return_matrix
 
 
@@ -124,7 +166,9 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                                        SmallPhaseHypEFC=True,
                                        dir_save_all_planes=None,
                                        silence=False,
-                                       visu=False):
+                                       visu=False,
+                                       estimator=None,
+                                       matrix_mode='synthetic'):
     """Create the jacobian matrix for Electric Field Conjugation for one
     wavelength. The Matrix is not limited to the DH size but to the whole FP
     [dimEstim, dimEstim]. First half is real part, second half is imag part.
@@ -169,6 +213,14 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
         Whether to silence print outputs.
     visu : bool default false
         if true, show the focal plane intensity in 2D for each mode.
+    estimator : Estimator, optional
+        Estimator providing the estimation technique and the SCC measurement
+        configuration. Required for ``matrix_mode='empirical'``.
+    matrix_mode : {"synthetic", "empirical"}, optional
+        ``synthetic`` (default) uses the perfect model electric field in the
+        matrix. ``empirical`` pushes each mode on the DM with its exact phase,
+        simulates the SCC probe acquisition and runs the estimator measurement
+        (SCC techniques only, ``scc_classical`` requires it).
 
     Returns
     --------
@@ -177,6 +229,15 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
     """
     if isinstance(initial_DM_command, (int, float)):
         initial_DM_command = np.zeros(testbed.number_act) + float(initial_DM_command)
+
+    if estimator is None:
+        if str(matrix_mode).lower() != 'synthetic':
+            raise ValueError("matrix_mode='empirical' requires an estimator.")
+        measurement_type = None
+        matrix_mode = 'synthetic'
+    else:
+        measurement_type = estimator.technique
+        matrix_mode = check_matrix_mode(measurement_type, matrix_mode)
 
     # wavelength = testbed.wavelength_0
     normalisation_testbed_EF_contrast = np.sqrt(testbed.norm_monochrom[testbed.wav_vec.tolist().index(wavelength)])
@@ -204,6 +265,7 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
 
     InterMat = np.zeros((2 * int(dimEstim**2), total_number_basis_modes))
     pos_in_matrix = 0
+    G0 = None
 
     for DM_name in testbed.name_of_DMs:
         DM: DeformableMirror = vars(testbed)[DM_name]
@@ -211,7 +273,8 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
             continue
 
         fileDirectMatrix, header_expected, bool_already_existing_matrix = name_header_efc_matrix(
-            testbed, DM, amplitudeEFC, SmallPhaseHypEFC, dimEstim, wavelength, matrix_dir)
+            testbed, DM, amplitudeEFC, SmallPhaseHypEFC, dimEstim, wavelength, matrix_dir,
+            measurement_type=measurement_type, matrix_mode=matrix_mode, estimator=estimator)
 
         DM.fnameDirectMatrix = os.path.join(matrix_dir, fileDirectMatrix + ".fits")
 
@@ -230,13 +293,28 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
         else:
             start_time = time.time()
 
-            # We measure the initial Focal plane that will be removed at the end.
-            # Be careful because todetector automatically normalized to contrast with the full testbed
-            # We checked that this is the same normalization as in Gvector
-            G0 = resizing(
-                testbed.todetector(entrance_EF=initial_estimated_wavefront,
-                                   dm_command=initial_DM_command,
-                                   dir_save_all_planes=dir_save_all_planes), dimEstim)
+            if G0 is None:
+                # The initial measurement is the same for all DMs: compute it
+                # only once per wavelength, the first time a matrix is built.
+                if matrix_mode == 'empirical':
+                    # Measure G0 using the estimator's probe/estimate chain,
+                    # exactly as a real correction loop would.
+                    probed = estimator.probe(testbed,
+                                             entrance_EF=initial_estimated_wavefront,
+                                             dm_command=initial_DM_command,
+                                             wavelength=wavelength)
+                    G0 = estimator.estimate(probed, wavelength=wavelength)[0]
+                    if G0.shape != (dimEstim, dimEstim):
+                        G0 = resizing(G0, dimEstim)
+                else:
+                    # We measure the initial Focal plane that will be removed at the end.
+                    # Be careful because todetector automatically normalized to contrast with the full testbed
+                    # We checked that this is the same normalization as in Gvector
+                    initial_field = testbed.todetector(entrance_EF=initial_estimated_wavefront,
+                                                       wavelength=wavelength,
+                                                       dm_command=initial_DM_command,
+                                                       dir_save_all_planes=dir_save_all_planes)
+                    G0 = resizing(initial_field, dimEstim)
             if not silence:
                 if (initial_DM_command == 0.).all():
                     print("")
@@ -251,7 +329,11 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                 sqrtnbract = int(np.sqrt(DM.total_act))
                 Name_FourrierBasis_fits = "Fourier_phases_" + DM.Name_DM + '_prad' + str(
                     DM.prad) + '_nact' + str(sqrtnbract) + 'x' + str(sqrtnbract)
-                phasesBasis = fits.getdata(os.path.join(DM.Model_local_dir, Name_FourrierBasis_fits + '.fits'))
+                # The cached Fourier phases are computed for a 1 nm basis
+                # vector. Apply the same poke amplitude as for the actuator
+                # basis before dividing the response by amplitudeEFC below.
+                phasesBasis = fits.getdata(
+                    os.path.join(DM.Model_local_dir, Name_FourrierBasis_fits + '.fits')) * amplitudeEFC
 
             else:
                 phasesBasis = np.zeros((DM.basis_size, DM.dim_overpad_pupil, DM.dim_overpad_pupil))
@@ -323,6 +405,67 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                                                DM.prad,
                                                dtype_complex=testbed.dtype_complex), DM.dim_overpad_pupil)
 
+            def propagate_downstream(wavefront, pinhole_scc=None):
+                """Propagate a field located after the actuated DM down to the detector.
+
+                The optics before the DM are not gone through again, which keeps
+                the matrix measurement as fast as the synthetic one. ``pinhole_scc``
+                is forwarded to the coronagraph to simulate SCC probe
+                acquisitions. Returns the focal field normalized like
+                ``testbed.todetector(..., in_contrast=True)``.
+
+                If ``pinhole_scc`` is a list of values, propagates through all
+                optics except the last one only once, then branches at the last
+                optic (the coronagraph) for each pinhole state. Returns a list
+                of focal fields in the same order as ``pinhole_scc``.
+                """
+                multiple = isinstance(pinhole_scc, (list, tuple))
+                pinhole_list = list(pinhole_scc) if multiple else [pinhole_scc]
+
+                # Propagate through all optics except the last one, once.
+                for osname in OpticSysNameAfter[:-1]:
+                    OpticSysAfter: OpticalSystem = vars(testbed)[osname]
+                    if isinstance(OpticSysAfter, DeformableMirror) and OpticSysAfter.active:
+
+                        # this subsystem is an active DM but not the one we actuate now (located after the one we actuate)
+                        if OpticSysAfter.z_position == 0:
+                            wavefront = wavefront * OpticSysAfter.EF_from_phase_and_ampl(
+                                phase_abb=DM_phase_init[testbed.name_of_DMs.index(osname)], wavelengths=wavelength)
+                        else:
+                            wavefront = OpticSysAfter.prop_pup_to_DM_and_back(
+                                wavefront, DM_phase_init[testbed.name_of_DMs.index(osname)], wavelength)
+
+                        if dir_save_all_planes is not None:
+                            # save phase on this DM
+                            name_plane = 'Phase_init_on_' + osname + f'_wl{int(wavelength * 1e9)}'
+                            save_plane_in_fits(dir_save_all_planes, name_plane,
+                                               DM_phase_init[testbed.name_of_DMs.index(osname)])
+
+                    else:
+                        wavefront = OpticSysAfter.EF_through(entrance_EF=wavefront,
+                                                             wavelength=wavelength)
+
+                    if dir_save_all_planes is not None:
+                        # save PP plane after this subsystem
+                        name_plane = 'EF_PP_after_' + osname + f'_wl{int(wavelength * 1e9)}'
+                        save_plane_in_fits(dir_save_all_planes, name_plane, wavefront)
+
+                # At the last optic, branch for each pinhole state.
+                last_osname = OpticSysNameAfter[-1]
+                last_os: OpticalSystem = vars(testbed)[last_osname]
+                results = []
+                for ps in pinhole_list:
+                    kwargs = {}
+                    if ps is not None and isinstance(last_os, Coronagraph):
+                        kwargs['pinhole_scc'] = ps
+                    field = last_os.todetector(entrance_EF=wavefront,
+                                               wavelength=wavelength,
+                                               in_contrast=False,
+                                               **kwargs) / normalisation_testbed_EF_contrast
+                    results.append(field)
+
+                return results if multiple else results[0]
+
             if visu:
                 plt.ion()
                 plt.figure()
@@ -336,7 +479,9 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                     if i % 10:
                         progress(i, DM.basis_size, status='')
 
-                if not SmallPhaseHypEFC:
+                if not SmallPhaseHypEFC or matrix_mode == 'empirical':
+                    # Exact phase exp(i phi). Empirical calibration always
+                    # pushes a real DM command, without small phase hypothesis.
                     if DM.z_position == 0:
 
                         wavefront = wavefrontupstream * DM.EF_from_phase_and_ampl(
@@ -382,48 +527,24 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                     save_plane_in_fits(dir_save_all_planes, name_plane, wavefront)
                 # and finally we go through the subsystems after the DMs we want to actuate
                 # (other DMs, coronagraph, etc). These ones we have to go through for each phase of the Basis
-                for osname in OpticSysNameAfter:
-                    OpticSysAfter: OpticalSystem = vars(testbed)[osname]
-                    if osname != OpticSysNameAfter[-1]:
-
-                        if isinstance(OpticSysAfter, DeformableMirror) and OpticSysAfter.active:
-
-                            # this subsystem is an active DM but not the one we actuate now (located after the one we actuate)
-                            if OpticSysAfter.z_position == 0:
-                                wavefront = wavefront * OpticSysAfter.EF_from_phase_and_ampl(
-                                    phase_abb=DM_phase_init[testbed.name_of_DMs.index(osname)], wavelengths=wavelength)
-                            else:
-                                wavefront = OpticSysAfter.prop_pup_to_DM_and_back(
-                                    wavefront, DM_phase_init[testbed.name_of_DMs.index(osname)], wavelength)
-
-                            if dir_save_all_planes is not None:
-                                name_plane = 'Phase_init_on_' + osname + f'_wl{int(wavelength * 1e9)}'
-                                save_plane_in_fits(dir_save_all_planes, name_plane,
-                                                   DM_phase_init[testbed.name_of_DMs.index(osname)])
-
-                        else:
-                            wavefront = OpticSysAfter.EF_through(entrance_EF=wavefront, wavelength=wavelength)
-
-                        if dir_save_all_planes is not None:
-                            name_plane = 'EF_PP_after_' + osname + f'_wl{int(wavelength * 1e9)}'
-                            save_plane_in_fits(dir_save_all_planes, name_plane, wavefront)
+                if matrix_mode == 'empirical':
+                    # Simulate the SCC probe acquisition(s) via downstream
+                    # propagation only (upstream optics are already applied),
+                    # then run the estimator measurement as on a real instrument.
+                    if measurement_type == 'scc_classical':
+                        final_field = propagate_downstream(wavefront, pinhole_scc='on')
+                        probed = [np.abs(final_field)**2]
                     else:
-                        # this is the last one ! so we propagate to FP and resample to estimation size
-                        # we have to be careful with the normalization, by default this is the
-                        # normalization of the last optical system (probably the coronograph)
-                        # not of the full system (because we went through each optics one by one, not
-                        # through the whole system at once). For this reason, we do not use the defaut
-                        # automatic normalization (in_contrast=False) but normalize "by hand" using
-                        # normalisation_testbed_EF_contrast which is the  max value of the PSF at this
-                        # wavelength for the whole testbed. This is the same normalization as G0.
+                        field_on, field_off = propagate_downstream(wavefront, pinhole_scc=['on', 'off'])
+                        probed = [np.stack((field_on, field_off))]
+                    Gvector = estimator.estimate(probed, wavelength=wavelength)[0]
+                else:
+                    final_field = propagate_downstream(wavefront)
+                    Gvector = resizing(final_field, dimEstim)
 
-                        Gvector = resizing(
-                            OpticSysAfter.todetector(entrance_EF=wavefront, wavelength=wavelength, in_contrast=False) /
-                            normalisation_testbed_EF_contrast, dimEstim)
-
-                        if dir_save_all_planes is not None:
-                            name_plane = 'FPAfterTestbed_' + osname + f'_wl{int(wavelength * 1e9)}'
-                            save_plane_in_fits(dir_save_all_planes, name_plane, Gvector)
+                if dir_save_all_planes is not None:
+                    name_plane = 'FPAfterTestbed_' + OpticSysNameAfter[-1] + f'_wl{int(wavelength * 1e9)}'
+                    save_plane_in_fits(dir_save_all_planes, name_plane, Gvector)
 
                 # TODO Should we remove the intial FP field G0 in all casese ? For ideal
                 # corono and flat DMs, this is 0, but it's not for non ideal coronagraph
@@ -434,7 +555,7 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
                 Gvector = (Gvector - G0) / amplitudeEFC
 
                 if dir_save_all_planes is not None:
-                    name_plane = 'Gvector_in_matrix_' + osname + f'_wl{int(wavelength * 1e9)}'
+                    name_plane = 'Gvector_in_matrix_' + OpticSysNameAfter[-1] + f'_wl{int(wavelength * 1e9)}'
                     save_plane_in_fits(dir_save_all_planes, name_plane, Gvector)
 
                 if visu:
@@ -470,7 +591,7 @@ def create_singlewl_interaction_matrix(testbed: Testbed,
 
 
 def name_header_efc_matrix(testbed: Testbed, DM: DeformableMirror, amplitudeEFC, SmallPhaseHypEFC, dimEstim, wavelength,
-                           matrix_dir):
+                           matrix_dir, measurement_type=None, matrix_mode='synthetic', estimator=None):
     """ Create the name of the file and header of the EFC matrix that will be used to
     identify precisely parameters used in the calcul of this matrix.
     We then load a potential matrix and compare the header to the one existing and return a false boolean
@@ -496,6 +617,14 @@ def name_header_efc_matrix(testbed: Testbed, DM: DeformableMirror, amplitudeEFC,
         wavelength in m.
     matrix_dir : string
         path to directory to save all the matrices here
+    measurement_type : str, optional
+        Estimation technique identifier stored in the file name and header.
+    matrix_mode : {"synthetic", "empirical"}, optional
+        Matrix calibration mode. Empirical matrices get a specific file name
+        suffix and header keys so they never reload synthetic caches.
+    estimator : Estimator, optional
+        Estimator providing the SCC measurement parameters recorded in the
+        header of empirical matrices.
 
     Returns
     --------
@@ -514,6 +643,13 @@ def name_header_efc_matrix(testbed: Testbed, DM: DeformableMirror, amplitudeEFC,
         headfile = "DirectMat_SmallPha"
     else:
         raise ValueError("Small Hypothesis is True or False([Correctionconfig]['SmallPhaseHypEFC'] parameter).")
+
+    if measurement_type is not None:
+        headfile += "_" + measurement_type
+    if matrix_mode == 'empirical':
+        # Empirical and synthetic matrices never share a file name or header,
+        # so cached matrices of the two modes are never mixed.
+        headfile += "_empirical"
 
     if DM.basis_type == 'fourier':
         basis_type_str = 'Four'
@@ -560,6 +696,22 @@ def name_header_efc_matrix(testbed: Testbed, DM: DeformableMirror, amplitudeEFC,
         header = from_param_to_header(necessary_dm_param, header)
 
         header = from_param_to_header(testbed.config_file["Coronaconfig"], header)
+
+    if DM.basis_type == 'fourier':
+        # Invalidate matrices written before Fourier phases were scaled by
+        # amplitudeEFC in create_singlewl_interaction_matrix(). This key is
+        # also needed for testbeds without an associated configuration file.
+        header['EFCBNORM'] = 'fourier_phase_nm_x_amplitude'
+    if measurement_type is not None:
+        header['MATMEAS'] = measurement_type
+    if matrix_mode == 'empirical':
+        header['MATMODE'] = 'empirical'
+        if estimator is not None:
+            # Record the SCC measurement parameters so that a change of these
+            # invalidates cached empirical matrices.
+            header['SCCSBRAD'] = estimator.scc_sideband_radius if estimator.scc_sideband_radius is not None else 0.
+            header['SCCLAFEC'] = estimator.scc_tukey_fraction
+            header['SCCSBSBN'] = estimator.scc_sideband
 
     # Loading any existing matrix and comparing their headers to make sure they are created
     # using the same set of parameters

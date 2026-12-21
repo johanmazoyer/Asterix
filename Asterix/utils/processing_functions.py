@@ -1,6 +1,53 @@
 import numpy as np
 
 
+def tukey_window(shape, center, radius, fraction=0.25, two_sided=False):
+    """Create a radial Tukey window centered on a Fourier-plane lobe.
+
+    Parameters
+    ----------
+    shape : tuple of int
+        Shape of the Fourier-plane array.
+    center : array-like of float
+        Lobe offset ``(row, column)`` from the array center.
+    radius : float
+        Outer radius of the window in pixels.
+    fraction : float, default 0.25
+        Fraction of the radius used by the cosine taper.
+    two_sided : bool, default False
+        If True, include the symmetric lobe as well.
+    """
+    if radius <= 0:
+        raise ValueError("The Tukey window radius must be positive.")
+    if not 0 <= fraction < 1:
+        raise ValueError("The Tukey taper fraction must be in [0, 1).")
+
+    yy, xx = np.indices(shape, dtype=float)
+    fft_center = np.asarray(shape, dtype=float) // 2
+    center = np.asarray(center, dtype=float)
+
+    def one_window(sign):
+        rr = np.hypot(yy - (fft_center[0] + sign * center[0]),
+                      xx - (fft_center[1] + sign * center[1]))
+        window = np.zeros(shape, dtype=float)
+        if fraction == 0:
+            window[rr <= radius] = 1.
+            return window
+
+        inner_radius = radius * (1 - fraction)
+        window[rr <= inner_radius] = 1.
+        transition = (rr > inner_radius) & (rr <= radius)
+        if radius > inner_radius:
+            phase = (rr[transition] - inner_radius) / (radius - inner_radius)
+            window[transition] = 0.5 * (1 + np.cos(np.pi * phase))
+        return window
+
+    window = one_window(1)
+    if two_sided:
+        window = np.maximum(window, one_window(-1))
+    return window
+
+
 def resizing(image, new):
     """Resample the focal plane image to create a 2D array with new dimensions.
 

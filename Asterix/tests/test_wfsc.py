@@ -36,9 +36,8 @@ def quick_run_no_save(config, data_dir):
     # Initialize the corrector
     corrector = Corrector(Correctionconfig,
                           thd2,
-                          estimator.dimEstim,
+                          estimator,
                           maskEstim=maskEstim,
-                          wav_vec_estim=estimator.wav_vec_estim,
                           matrix_dir=matrix_dir,
                           silence=silence)
 
@@ -187,7 +186,7 @@ def test_2dm_correction_roman():
 
 @pytest.fixture(scope="session", autouse=True)
 def cleanup(request):
-    """Cleanup a testing directory once we are finished,  because we want the matrices 
+    """Cleanup a testing directory once we are finished,  because we want the matrices
     to be redone everytime in testing.
     Found here https://stackoverflow.com/a/52873379
     """

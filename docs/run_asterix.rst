@@ -218,7 +218,7 @@ Self-Coherent Camera (SCC, Baudoz et al. 2006):
 ~~~~~~~~~~~~~~~~~~~~~~
 The [Estimationconfig] section contains the estimator parameters. An estimator is the thing that measure something you want to correct. 
 
-    - ``estimation`` : string, FP WF sensing : 'perfect' or 'pwp'.
+    - ``estimation`` : string, FP WF sensing : 'perfect', 'pwp', 'btp', 'scc_chopper' or 'scc_classical'.
     - ``Estim_bin_factor`` : int, We bin the estimation images used for PWP / perfect estim by this factor. this way dimEstim = dimScience / Estim_bin_factor and  Estim_sampling = Science_sampling / Estim_bin_factor. Be careful, this raise an error if Estim_sampling < 3.
 
 If ``estimation`` = 'pwp' or 'btp':
@@ -251,7 +251,7 @@ If ``DH_shape`` == 'circle':
 
 Matrix parameters:
 
-    - ``DM_basis`` : string, Actuator basis. Currently 'fourier' or 'actuator'. Same parameter for all DMs. Not case sensitive.
+    - ``DM_basis`` : string, Actuator basis. Currently 'fourier' or 'actuator'. Use 'fourier' for SCC Fourier-mode calibration. Same parameter for all DMs. Not case sensitive.
     - ``SmallPhaseHypEFCEFC`` : Bool, small phase hypothesis. If True : when applying modes on the DMs we, do a small phase assumption : exp(i phi_basis) = 1+ i.phi_basis. If False we keep exp(i phi_basis).
                         In both case, if the DMs are not initially flat (non zero initial_DM_command), we do not make the small phase assumption for initial DM phase.
     - ``correction_algorithm`` : 'efc' for Electric Field Conjugation, 'em' for Energy Minimization, 'sm' for Stroke Minimization, or 'steepest'. Not case sensitive.

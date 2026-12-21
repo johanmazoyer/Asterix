@@ -15,7 +15,7 @@ class Corrector:
     Corrector is a class which takes as parameter:
         - the testbed structure
         - the correction parameters
-        - the size of the estimation array
+        - the estimator structure
 
     It must contains 2 functions at least:
         - an initialization (e.g. Jacobian matrix) Corrector.__init__
@@ -32,9 +32,8 @@ class Corrector:
     def __init__(self,
                  Correctionconfig,
                  testbed: Testbed,
-                 dimEstim,
+                 estimator,
                  maskEstim=None,
-                 wav_vec_estim=None,
                  initial_estimated_wavefront=1.,
                  initial_DM_command=0.,
                  matrix_dir=None,
@@ -56,12 +55,11 @@ class Corrector:
             general correction parameters
         testbed : OpticalSystem.Testbed
             Testbed object which describe your testbed
-        dimEstim : int
-            size of the output image [dimEstimxdimEstim] in the estimator
-        maskEstim : 2d numpy array, default: np.zeros([dimEstim, dimEstim])
-            binary array of size [dimEstim, dimEstim] : dark hole mask
-        wav_vec_estim : list of wavelengths, default: [testbed.wavelength_0]
-            vector of wavelengths for polychromatic correction
+        estimator : Estimator
+            Estimator object providing the estimation image size, wavelengths,
+            and estimation technique.
+        maskEstim : 2d numpy array, default: np.zeros([estimator.dimEstim, estimator.dimEstim])
+            binary array of size [estimator.dimEstim, estimator.dimEstim] : dark hole mask
         input_wavefront : float or 2d complex array or 3d complex array
             Initial wavefront at the beginning of this loop.
             Electrical Field which can be a:
@@ -95,6 +93,10 @@ class Corrector:
         if not isinstance(testbed, OpticalSystem):
             raise TypeError("testbed must be an OpticalSystem object")
 
+        self.estimator = estimator
+        self.matrix_mode = wfc.check_matrix_mode(estimator.technique,
+                                                 Correctionconfig["matrix_mode"])
+
         basis_type = Correctionconfig["DM_basis"].lower()
         self.total_number_modes = 0
 
@@ -118,12 +120,8 @@ class Corrector:
         self.regularization = Correctionconfig["regularization"]
 
         # we make the dimension of the estimation and the wavelengths attributes of the correction also.
-        self.dimEstim = dimEstim
-
-        if wav_vec_estim is not None:
-            self.wav_vec_estim = wav_vec_estim
-        else:
-            self.wav_vec_estim = np.array([testbed.wavelength_0])
+        self.dimEstim = estimator.dimEstim
+        self.wav_vec_estim = estimator.wav_vec_estim
 
         if maskEstim is not None:
             self.MaskEstim = maskEstim
@@ -142,7 +140,7 @@ class Corrector:
                     print("Creating directory " + realtestbed_dir)
                 os.makedirs(realtestbed_dir)
 
-            number_wl_in_matrix = len(wav_vec_estim)
+            number_wl_in_matrix = len(self.wav_vec_estim)
 
             if testbed.DM1.active & testbed.DM2.active:
 
@@ -179,8 +177,9 @@ class Corrector:
                 for actu_i in range(int_matrix.shape[0]):
                     image = np.reshape(
                         int_matrix[actu_i, :int_matrix.shape[1] // 2],
-                        (dimEstim, dimEstim)) + 1j * np.reshape(int_matrix[actu_i, int_matrix.shape[1] // 2:],
-                                                                (dimEstim, dimEstim))
+                        (self.dimEstim, self.dimEstim)) + 1j * np.reshape(
+                            int_matrix[actu_i, int_matrix.shape[1] // 2:],
+                            (self.dimEstim, self.dimEstim))
                     int_matrix_transpose_indiv[actu_i, :int_matrix.shape[1] // 2] = np.real(
                         np.transpose(image).flatten())
                     int_matrix_transpose_indiv[actu_i,
@@ -315,7 +314,9 @@ class Corrector:
                                                      wav_vec_estim=self.wav_vec_estim,
                                                      dir_save_all_planes=None,
                                                      silence=silence,
-                                                     visu=False)
+                                                     visu=False,
+                                                     estimator=self.estimator,
+                                                     matrix_mode=self.matrix_mode)
 
             self.Gmatrix = wfc.crop_interaction_matrix_to_dh(interMat, self.MaskEstim)
 
