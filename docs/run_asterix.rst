@@ -205,12 +205,24 @@ If phase coronagraph:
 
     - ``achrom_phase_coro`` : bool. We can choose to use it in achromatic mode (the phase focal plane mask diplays the same behavior for each wavelengths) or not (phase is introduced by material step and therefore chromatic behavior).
 
+Self-Coherent Camera (SCC, Baudoz et al. 2006):
+
+    - ``scc`` : bool. If True, a small reference pinhole is added in the Lyot stop (outside its clear aperture).
+    - ``scc_ref_diam`` : float, diameter of the SCC reference pinhole, in units of the Lyot stop diameter D_L.
+    - ``scc_ref_separation`` : float, radial distance of the pinhole center from the optical axis, in units of the Lyot stop diameter D_L.
+    - ``scc_ref_pos_angle`` : float, angle of the pinhole position in degrees, counter-clockwise from the x-axis.
+      Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86) requires ``scc_ref_separation > 1.5 + scc_ref_diam/2`` in units of D_L,
+      so that the lateral peaks of the Fourier transform of the science image are separated from the central peak;
+      a warning is issued if this is not satisfied. This typically requires a large ['overpadding_pupilplane_factor'] (e.g. 3.5).
+
+    At propagation time, ``EF_through`` (and therefore ``todetector`` and ``todetector_intensity``) accepts a ``pinhole_scc`` keyword set to ``"on"`` or ``"off"`` to open or close the reference pinhole without modifying the Lyot stop. The default is ``"off"``: the pinhole is only opened knowingly with ``pinhole_scc="on"``. This makes it easy to measure the reference wave alone, e.g. ``EF_ref = testbed.todetector(pinhole_scc="on") - testbed.todetector(pinhole_scc="off")``.
+
 
 [Estimationconfig]
 ~~~~~~~~~~~~~~~~~~~~~~
 The [Estimationconfig] section contains the estimator parameters. An estimator is the thing that measure something you want to correct. 
 
-    - ``estimation`` : string, FP WF sensing : 'perfect' or 'pwp'.
+    - ``estimation`` : string, FP WF sensing : 'perfect', 'pwp', 'btp', 'scc_chopper' or 'scc_classical'.
     - ``Estim_bin_factor`` : int, We bin the estimation images used for PWP / perfect estim by this factor. this way dimEstim = dimScience / Estim_bin_factor and  Estim_sampling = Science_sampling / Estim_bin_factor. Be careful, this raise an error if Estim_sampling < 3.
 
 If ``estimation`` = 'pwp' or 'btp':
@@ -243,7 +255,7 @@ If ``DH_shape`` == 'circle':
 
 Matrix parameters:
 
-    - ``DM_basis`` : string, Actuator basis. Currently 'fourier' or 'actuator'. Same parameter for all DMs. Not case sensitive.
+    - ``DM_basis`` : string, Actuator basis. Currently 'fourier' or 'actuator'. Use 'fourier' for SCC Fourier-mode calibration. Same parameter for all DMs. Not case sensitive.
     - ``SmallPhaseHypEFCEFC`` : Bool, small phase hypothesis. If True : when applying modes on the DMs we, do a small phase assumption : exp(i phi_basis) = 1+ i.phi_basis. If False we keep exp(i phi_basis).
                         In both case, if the DMs are not initially flat (non zero initial_DM_command), we do not make the small phase assumption for initial DM phase.
     - ``correction_algorithm`` : 'efc' for Electric Field Conjugation, 'em' for Energy Minimization, 'sm' for Stroke Minimization, or 'steepest'. Not case sensitive.

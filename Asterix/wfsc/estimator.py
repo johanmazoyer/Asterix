@@ -4,7 +4,7 @@ import numpy as np
 from astropy.io import fits
 
 from Asterix.utils import resizing, save_plane_in_fits, from_param_to_header
-from Asterix.optics import OpticalSystem, Testbed
+from Asterix.optics import OpticalSystem, Testbed, Coronagraph
 
 import Asterix.wfsc.wf_sensing_functions as wfs
 
@@ -155,7 +155,32 @@ class Estimator:
         # We round and make it so we're always even sized and slightly smaller than the ideal size.
         self.dimEstim = int(np.floor(self.Estim_sampling / testbed.Science_sampling * testbed.dimScience / 2) * 2)
 
-        if self.technique == "perfect":
+        if wfs.is_scc_estimator(self.technique):
+            self.is_focal_plane = True
+            self.is_complex = True
+            if self.polychrom == 'broadband_pwprobes':
+                raise ValueError("broadband_pwprobes is specific to pairwise probing; use singlewl or multiwl for SCC.")
+            self.scc_corono = None
+            for subsystem_name in testbed.subsystems:
+                subsystem = getattr(testbed, subsystem_name)
+                if isinstance(subsystem, Coronagraph) and subsystem.scc:
+                    self.scc_corono = subsystem
+                    break
+            if self.scc_corono is None:
+                raise ValueError("SCC estimation requested but no coronagraph with SCC enabled found in testbed.")
+            self.scc_sideband_radius = Estimationconfig.get("scc_sideband_radius", None)
+            if self.scc_sideband_radius is not None:
+                self.scc_sideband_radius = float(self.scc_sideband_radius)
+                if self.scc_sideband_radius <= 0:
+                    self.scc_sideband_radius = None
+            self.scc_tukey_fraction = float(Estimationconfig.get("scc_tukey_fraction", 0.05))
+            if not 0 <= self.scc_tukey_fraction < 1:
+                raise ValueError("scc_tukey_fraction must be in [0, 1).")
+            self.scc_sideband = str(Estimationconfig.get("scc_sideband", "plus")).lower()
+            if self.scc_sideband not in ("plus", "minus"):
+                raise ValueError("scc_sideband must be 'plus' or 'minus'.")
+
+        elif self.technique == "perfect":
             self.is_focal_plane = True
             self.is_complex = True
             if self.polychrom == 'broadband_pwprobes':
@@ -244,7 +269,7 @@ class Estimator:
         else:
             raise NotImplementedError("This estimation algorithm is not yet implemented")
 
-    def probe(self, testbed: Testbed, entrance_EF=1., dm_command=0., perfect_estimation=False, **kwargs):
+    def probe(self, testbed: Testbed, entrance_EF=1., dm_command=0., perfect_estimation=False, wavelength=None, **kwargs):
         """Use the DM or the testbed to probe the aberrations with a given input wavefront and a
         state of the DMs.
 
@@ -266,19 +291,20 @@ class Estimator:
 
         Returns
         --------
-        probed_fp_images : list of 3D arrays
-            Probed images for each wavelengths.
-            Each arrays are of size of sixe [2*nprobes, dimEstim, dimEstim] if PWP
-            or [1 + nprobes, dimEstim, dimEstim] if BTP.
+        probed_fp_images : list of arrays
+            Probed images for each wavelength. PWP/BTP arrays contain their probes.
+            SCC chopper arrays contain [fields_on, fields_off], while SCC Tukey
+            arrays contain one real on-pinhole image (or the off field for the
+            perfect-estimation oracle).
 
         """
 
-        if 'wavelength' in kwargs:
-            raise ValueError(("probe() function is polychromatic, "
-                              "do not use wavelength keyword. "
-                              "Use 'wavelengths' keyword even for monochromatic intensity"))
+        if wavelength is None:
+            wavelengths_to_probe = self.wav_vec_estim
+        else:
+            wavelengths_to_probe = [wavelength]
 
-        if isinstance(entrance_EF, (float, int)):
+        if isinstance(entrance_EF, (float, int, complex, np.number)):
             entrance_EF = np.repeat(entrance_EF, testbed.nb_wav)
         elif entrance_EF.shape == testbed.wav_vec.shape:
             pass
@@ -294,11 +320,60 @@ class Estimator:
 
         probed_fp_images = []
 
+        if wfs.is_scc_estimator(self.technique):
+            if self.polychrom == 'broadband_pwprobes':
+                raise ValueError("broadband_pwprobes is not defined for SCC estimation.")
+            if 'pinhole_scc' in kwargs:
+                raise ValueError("pinhole_scc is controlled by the SCC estimator; do not pass it to probe().")
+            nb_photons = kwargs.pop('nb_photons', 0)
+            if nb_photons is not None and nb_photons > 0:
+                raise NotImplementedError("Photon-noise SCC probes are not yet available.")
+
+            for wavei in wavelengths_to_probe:
+                entrance_EF_wave = entrance_EF[testbed.wav_vec.tolist().index(wavei)]
+                if self.technique == 'scc_classical':
+                    if perfect_estimation:
+                        # Oracle path used by the correction loop: return the
+                        # science field with the reference pinhole closed.
+                        field = testbed.todetector(entrance_EF=entrance_EF_wave,
+                                                   wavelength=wavei,
+                                                   dm_command=dm_command,
+                                                   in_contrast=True,
+                                                   pinhole_scc="off",
+                                                   **kwargs)
+                        probed_fp_images.append(field)
+                    else:
+                        # Tukey SCC uses only the on-pinhole image.
+                        field = testbed.todetector(entrance_EF=entrance_EF_wave,
+                                                   wavelength=wavei,
+                                                   dm_command=dm_command,
+                                                   in_contrast=True,
+                                                   pinhole_scc="on",
+                                                   **kwargs)
+                        probed_fp_images.append(np.abs(field)**2)
+                else:
+                    fields_off = testbed.todetector(entrance_EF=entrance_EF_wave,
+                                                    wavelength=wavei,
+                                                    dm_command=dm_command,
+                                                    in_contrast=True,
+                                                    pinhole_scc="off",
+                                                    **kwargs)
+                    fields_on = testbed.todetector(entrance_EF=entrance_EF_wave,
+                                                   wavelength=wavei,
+                                                   dm_command=dm_command,
+                                                   in_contrast=True,
+                                                   pinhole_scc="on",
+                                                   **kwargs)
+                    # Chopper uses both fields to form its intensity difference
+                    # and to calibrate the reference wave.
+                    probed_fp_images.append(np.stack((fields_on, fields_off)))
+            return probed_fp_images
+
         if (self.technique == "perfect") or (perfect_estimation):
             # in the perfect estimation case, we return the focal plane electric field as "probed" images
 
             if self.polychrom == 'multiwl':
-                for i, wavei in enumerate(self.wav_vec_estim):
+                for i, wavei in enumerate(wavelengths_to_probe):
                     resultatestimation = testbed.todetector(
                         entrance_EF=entrance_EF[testbed.wav_vec.tolist().index(wavei)],
                         dm_command=dm_command,
@@ -312,14 +387,14 @@ class Estimator:
 
             elif self.polychrom == 'singlewl':
                 resultatestimation = testbed.todetector(entrance_EF=entrance_EF[testbed.wav_vec.tolist().index(
-                    self.wav_vec_estim[0])],
+                    wavelengths_to_probe[0])],
                                                         dm_command=dm_command,
-                                                        wavelength=self.wav_vec_estim[0])
+                                                        wavelength=wavelengths_to_probe[0])
                 probed_fp_images.append(resizing(resultatestimation, self.dimEstim))
 
                 if 'dir_save_all_planes' in kwargs.keys():
                     if kwargs['dir_save_all_planes'] is not None:
-                        name_plane = 'Perfect_estimate_singlewl' + f'_wl{int(self.wav_vec_estim[0] * 1e9)}'
+                        name_plane = 'Perfect_estimate_singlewl' + f'_wl{int(wavelengths_to_probe[0] * 1e9)}'
                         save_plane_in_fits(kwargs['dir_save_all_planes'], name_plane, probed_fp_images[-1])
 
             elif self.polychrom == 'broadband_pwprobes':
@@ -337,7 +412,7 @@ class Estimator:
                     if kwargs['nb_photons'] > 0:
                         kwargs['nb_photons'] = kwargs['nb_photons'] / testbed.Delta_wav * self.delta_wav_estim_individual
 
-                for i, wavei in enumerate(self.wav_vec_estim):
+                for i, wavei in enumerate(wavelengths_to_probe):
                     probed_fp_images_i = wfs.simulate_pw_probes(entrance_EF[testbed.wav_vec.tolist().index(wavei)],
                                                                 testbed,
                                                                 self.dmcommand_probes,
@@ -349,11 +424,11 @@ class Estimator:
 
             elif self.polychrom == 'singlewl':
                 probed_fp_images_i = wfs.simulate_pw_probes(entrance_EF[testbed.wav_vec.tolist().index(
-                    self.wav_vec_estim[0])],
+                    wavelengths_to_probe[0])],
                                                             testbed,
                                                             self.dmcommand_probes,
                                                             dm_command=dm_command,
-                                                            wavelengths=self.wav_vec_estim[0],
+                                                            wavelengths=wavelengths_to_probe[0],
                                                             pwp_or_btp=self.technique,
                                                             **kwargs)
                 probed_fp_images.append(probed_fp_images_i)
@@ -370,7 +445,7 @@ class Estimator:
 
         return probed_fp_images
 
-    def estimate(self, probed_fp_images, perfect_estimation=False, dtype_complex='complex128', testbed=None, **kwargs):
+    def estimate(self, probed_fp_images, perfect_estimation=False, dtype_complex='complex128', testbed=None, wavelength=None, **kwargs):
         """Measure an estimation from a testbed, with a given input the probed images.
         For some estimation algorithms (btp) we need to use a model of the testbed.
 
@@ -402,6 +477,55 @@ class Estimator:
             estimation of the Electrical field
         """
 
+        if wavelength is None:
+            wavelengths_to_estimate = self.wav_vec_estim
+        else:
+            wavelengths_to_estimate = [wavelength]
+
+        if wfs.is_scc_estimator(self.technique):
+            result_estim = []
+            for i, wavei in enumerate(wavelengths_to_estimate):
+                measurement = np.asarray(probed_fp_images[i])
+
+                if self.technique == 'scc_classical':
+                    if measurement.ndim != 2:
+                        raise ValueError("scc_classical probes must contain one on image per wavelength.")
+                    if perfect_estimation:
+                        estimate = measurement
+                    else:
+                        estimate = wfs.scc_classical_measure_from_intensity(
+                            measurement,
+                            self.scc_corono,
+                            wavelength=wavei,
+                            sideband_radius=self.scc_sideband_radius,
+                            tukey_fraction=self.scc_tukey_fraction,
+                            sideband=self.scc_sideband)
+                else:
+                    if measurement.ndim != 3 or measurement.shape[0] != 2:
+                        raise ValueError("SCC chopper probes must contain [fields_on, fields_off] per wavelength.")
+                    if perfect_estimation:
+                        estimate = measurement[1]
+                    else:
+                        estimate = wfs.scc_estimate_from_fields(
+                            measurement[0],
+                            measurement[1],
+                            self.scc_corono,
+                            wavelength=wavei,
+                            mode=self.technique,
+                            sideband_radius=self.scc_sideband_radius,
+                            tukey_fraction=self.scc_tukey_fraction,
+                            sideband=self.scc_sideband)
+
+                if estimate.shape != (self.dimEstim, self.dimEstim):
+                    estimate = resizing(estimate, self.dimEstim)
+                result_estim.append(np.asarray(estimate, dtype=dtype_complex))
+
+                if 'dir_save_all_planes' in kwargs.keys():
+                    if kwargs['dir_save_all_planes'] is not None:
+                        name_plane = 'SCC_estimate_' + self.technique + f'_wl{int(wavei * 1e9)}'
+                        save_plane_in_fits(kwargs['dir_save_all_planes'], name_plane, result_estim[-1])
+            return result_estim
+
         if (self.technique == "perfect") or (perfect_estimation):
             return probed_fp_images
 
@@ -410,7 +534,7 @@ class Estimator:
 
             if self.polychrom == 'multiwl':
 
-                for i, wavei in enumerate(self.wav_vec_estim):
+                for i, wavei in enumerate(wavelengths_to_estimate):
                     if self.technique in ["btp"]:
                         differences = wfs.btp_difference(probed_fp_images[i], testbed, self.dmcommand_probes, wavei)
                     else:
@@ -430,7 +554,7 @@ class Estimator:
             elif self.polychrom in ['singlewl', 'broadband_pwprobes']:
                 if self.technique in ["btp"]:
                     differences = wfs.btp_difference(probed_fp_images[0], testbed, self.dmcommand_probes,
-                                                     self.wav_vec_estim[0])
+                                                     wavelengths_to_estimate[0])
                 else:
                     differences = wfs.pw_difference(probed_fp_images[0])
 
@@ -439,7 +563,7 @@ class Estimator:
 
                 if 'dir_save_all_planes' in kwargs.keys():
                     if kwargs['dir_save_all_planes'] is not None:
-                        name_plane = 'PW_estimate_singlewl' + f'_wl{int(self.wav_vec_estim[0] * 1e9)}'
+                        name_plane = 'PW_estimate_singlewl' + f'_wl{int(wavelengths_to_estimate[0] * 1e9)}'
                         save_plane_in_fits(kwargs['dir_save_all_planes'], name_plane, result_estim[-1])
 
             else:

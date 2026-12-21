@@ -5,7 +5,7 @@ import numpy as np
 
 from astropy.io import fits
 
-from Asterix.utils import resizing, invert_svd, save_plane_in_fits, from_param_to_header, crop_or_pad_image
+from Asterix.utils import resizing, invert_svd, save_plane_in_fits, from_param_to_header, crop_or_pad_image, tukey_window
 from Asterix.optics import DeformableMirror, Testbed
 import Asterix.optics.propagation_functions as prop
 
@@ -703,3 +703,265 @@ def pw_difference(Probed_images):
         Difference[count] = Probed_images[2 * count] - Probed_images[2 * count + 1]
 
     return Difference
+
+
+SCC_ESTIMATION_MODES = ("scc_chopper", "scc_classical")
+
+
+def is_scc_estimator(technique):
+    """Return True for the SCC estimators (``scc`` is kept as a chopper alias)."""
+    technique = str(technique).lower()
+    return technique in SCC_ESTIMATION_MODES or technique == "scc"
+
+
+def scc_sideband_position(coronagraph, image_dim, wavelength=None):
+    """Return the lateral OTF peak offset as ``(row, column)`` in pixels.
+
+    The pinhole position is stored as ``(x, y)`` in the Lyot plane, whereas
+    numpy image axes are ``(y, x)``. The MFT sampling gives the conversion
+    between a Lyot-plane displacement and an OTF frequency.
+    """
+    ratio = 1. if wavelength is None else wavelength / coronagraph.wavelength_0
+    scale = image_dim / (2 * coronagraph.prad * coronagraph.Science_sampling * ratio)
+    position_xy = np.asarray(coronagraph.scc_ref_hole_pos_pix, dtype=float) * scale
+    return position_xy[::-1]
+
+
+def scc_default_sideband_radius(coronagraph, image_dim, wavelength=None):
+    """Estimate the radial extent of an SCC sideband in OTF pixels.
+
+    The lateral OTF peak is the cross-correlation of the Lyot stop and the
+    reference pinhole, so its radius is (D_Lyot + D_pinhole) / 2 in the Lyot
+    plane, scaled to OTF pixels.
+    """
+    ratio = 1. if wavelength is None else wavelength / coronagraph.wavelength_0
+    lyot_radius_pix = coronagraph.diam_lyot_pix / 2
+    pupil_extent = lyot_radius_pix + coronagraph.scc_ref_hole_rad_pix
+    lobe_radius = pupil_extent * image_dim / (2 * coronagraph.prad * coronagraph.Science_sampling * ratio)
+    return lobe_radius
+
+
+def scc_extract_sideband(differential_intensity,
+                         center,
+                         radius,
+                         mode="scc_chopper",
+                         tukey_fraction=0.05,
+                         sideband=1,
+                         return_window=False):
+    """Isolate one SCC lateral peak of an image.
+
+    Both modes use a radial Tukey window to isolate the selected lateral OTF
+    lobe. For chopper mode the input is the on/off differential intensity and
+    the returned array is the inverse Fourier transform of the isolated
+    cross-term sideband. For classical mode the input is the on-pinhole image
+    only: the selected lobe is recentred before the inverse Fourier transform,
+    and the negative sideband is conjugated to preserve the field orientation.
+    """
+    differential_intensity = np.asarray(differential_intensity)
+    if differential_intensity.ndim != 2 or differential_intensity.shape[0] != differential_intensity.shape[1]:
+        raise ValueError("The SCC differential image must be a square 2D array.")
+
+    mode = str(mode).lower()
+    if mode == "scc":
+        mode = "scc_chopper"
+    if mode not in SCC_ESTIMATION_MODES and mode not in ("chopper",):
+        raise ValueError(f"Unknown SCC extraction mode '{mode}'.")
+    if sideband not in (1, -1):
+        raise ValueError("sideband must be +1 or -1.")
+
+    if radius <= 0:
+        raise ValueError("The SCC sideband radius must be positive.")
+
+    center = np.asarray(center, dtype=float)
+    original_shape = differential_intensity.shape
+    original_dim = original_shape[0]
+
+    # Calculate the minimum padded size needed to fit the full window
+    # (center ± radius) without wraparound in the Fourier transform.
+    max_offset = np.max(np.abs(sideband * center)) + radius
+    required_dim = int(2 * np.ceil(max_offset + 1))
+    if required_dim % 2 == 1:
+        required_dim += 1
+
+    if required_dim > original_dim:
+        # Zero-pad the image symmetrically to avoid wraparound artifacts.
+        pad_total = required_dim - original_dim
+        pad_before = pad_total // 2
+        pad_after = pad_total - pad_before
+        differential_intensity = np.pad(
+            differential_intensity,
+            ((pad_before, pad_after), (pad_before, pad_after)),
+            mode='constant')
+        scale = required_dim / original_dim
+        center = center * scale
+        radius = radius * scale
+
+    shape = differential_intensity.shape
+
+    window = tukey_window(shape, sideband * center, radius, fraction=tukey_fraction)
+
+    otf = np.fft.fftshift(np.fft.fft2(differential_intensity))
+    filtered_otf = otf * window
+    if mode in ("scc_classical",):
+        # Recentre the selected lobe before returning to the image plane.
+        # The remaining fractional-pixel shift is calibrated by the EFC matrix.
+        shift = -sideband * np.rint(center).astype(int)
+        filtered_otf = np.roll(filtered_otf, (shift[0], shift[1]), axis=(0, 1))
+
+    cross_term = np.fft.ifft2(np.fft.ifftshift(filtered_otf))
+    if mode in ("scc_classical",) and sideband == -1:
+        cross_term = np.conj(cross_term)
+
+    # Crop back to the original image size if we padded.
+    if cross_term.shape[0] != original_dim:
+        pad_total = cross_term.shape[0] - original_dim
+        crop_before = pad_total // 2
+        crop_after = pad_total - crop_before
+        cross_term = cross_term[crop_before:cross_term.shape[0] - crop_after,
+                                crop_before:cross_term.shape[1] - crop_after]
+
+    if return_window:
+        return cross_term, window
+    return cross_term
+
+
+def scc_classical_measure_from_intensity(image_on,
+                                         coronagraph,
+                                         wavelength=None,
+                                         sideband_radius=None,
+                                         tukey_fraction=0.05,
+                                         sideband="plus"):
+    """Extract a complex SCC measurement from an on-pinhole image only.
+
+    The Tukey window isolates the selected lateral OTF lobe. The lobe is then
+    recentred and inverse Fourier transformed to obtain a focal-plane complex
+    measurement suitable for dark-hole masking and EFC calibration.
+    """
+    image_on = np.asarray(image_on)
+    if image_on.ndim != 2 or image_on.shape[0] != image_on.shape[1]:
+        raise ValueError("The SCC on image must be a square 2D array.")
+
+    if sideband in ("plus", "+", 1):
+        sideband_sign = 1
+    elif sideband in ("minus", "-", -1):
+        sideband_sign = -1
+    else:
+        raise ValueError("sideband must be 'plus' or 'minus'.")
+
+    image_dim = image_on.shape[0]
+    center = scc_sideband_position(coronagraph, image_dim, wavelength=wavelength)
+    if sideband_radius is None:
+        sideband_radius = scc_default_sideband_radius(coronagraph, image_dim, wavelength=wavelength)
+
+    return scc_extract_sideband(image_on,
+                                center,
+                                sideband_radius,
+                                mode="scc_classical",
+                                tukey_fraction=tukey_fraction,
+                                sideband=sideband_sign)
+
+
+def scc_estimate_from_fields(fields_on,
+                             fields_off,
+                             coronagraph,
+                             wavelength=None,
+                             mode="scc_chopper",
+                             sideband_radius=None,
+                             tukey_fraction=0.05,
+                             sideband="plus"):
+    """Reconstruct a complex field from SCC acquisitions.
+
+    For ``scc_chopper``, ``fields_on`` and ``fields_off`` are the complex
+    focal fields measured with the reference pinhole open and closed. Their
+    intensity difference is ``|A+B|^2 - |A|^2 = |B|^2 + A B^* + A^* B``.
+    Isolating one lateral OTF peak gives ``A B^*`` (or its conjugate), which
+    is normalized by the measured reference field ``B = fields_on - fields_off``.
+
+    For ``scc_classical``, only ``fields_on`` is used. The on-image intensity is
+    filtered with a radial Tukey window, recentred, and inverse transformed.
+
+    Parameters
+    ----------
+    fields_on : array_like, complex, shape (N, N)
+        Square 2D complex focal field acquired with the reference pinhole
+        open.
+    fields_off : array_like, complex, shape (N, N), optional
+        Square 2D complex focal field acquired with the reference pinhole
+        closed. Required for ``scc_chopper`` mode; unused in ``scc_classical``
+        mode, where it may be ``None``.
+    coronagraph : Coronagraph
+        Coronagraph instance providing the SCC pinhole position, radius,
+        and science sampling used to locate and size the OTF sideband.
+    wavelength : float, optional
+        Wavelength at which the fields were acquired. Defaults to the
+        coronagraph reference wavelength when ``None``.
+    mode : {"scc_chopper", "scc_classical"}, optional
+        Estimation mode (default "scc_chopper"). ``"scc"`` and
+        ``"chopper"`` are accepted as aliases for ``"scc_chopper"``.
+    sideband_radius : float, optional
+        Radial extent of the OTF sideband in pixels. Defaults to
+        ``scc_default_sideband_radius`` when ``None``.
+    tukey_fraction : float, optional
+        Fraction of the window radius over which the Tukey taper extends
+        (default 0.05).
+    sideband : {"plus", "minus"}, optional
+        Which lateral OTF lobe to isolate (default "plus"). The negative
+        sideband result is conjugated to preserve the field orientation.
+
+    Returns
+    -------
+    numpy.ndarray, complex, shape (N, N)
+        Reconstructed complex focal-plane field suitable for dark-hole
+        masking and EFC calibration.
+    """
+    fields_on = np.asarray(fields_on)
+    mode = str(mode).lower()
+    if mode in ("scc_classical",):
+        return scc_classical_measure_from_intensity(np.abs(fields_on)**2,
+                                                    coronagraph,
+                                                    wavelength=wavelength,
+                                                    sideband_radius=sideband_radius,
+                                                    tukey_fraction=tukey_fraction,
+                                                    sideband=sideband)
+
+    fields_off = np.asarray(fields_off)
+    if fields_on.shape != fields_off.shape or fields_on.ndim != 2:
+        raise ValueError("fields_on and fields_off must have the same square 2D shape.")
+    if mode == "scc":
+        mode = "scc_chopper"
+    if mode not in ("scc_chopper", "chopper"):
+        raise ValueError(f"Unknown SCC field-estimation mode '{mode}'.")
+
+    reference = fields_on - fields_off
+    reference_power = np.abs(reference)**2
+    if not np.any(reference_power > 0):
+        raise ValueError("The SCC reference field is zero: check the pinhole and its position.")
+
+    if sideband in ("plus", "+", 1):
+        sideband_sign = 1
+    elif sideband in ("minus", "-", -1):
+        sideband_sign = -1
+    else:
+        raise ValueError("sideband must be 'plus' or 'minus'.")
+
+    image_dim = fields_on.shape[0]
+    center = scc_sideband_position(coronagraph, image_dim, wavelength=wavelength)
+    if sideband_radius is None:
+        sideband_radius = scc_default_sideband_radius(coronagraph, image_dim, wavelength=wavelength)
+
+    differential_intensity = np.abs(fields_on)**2 - np.abs(fields_off)**2
+    cross_term = scc_extract_sideband(differential_intensity,
+                                      center,
+                                      sideband_radius,
+                                      mode=mode,
+                                      tukey_fraction=tukey_fraction,
+                                      sideband=sideband_sign)
+
+    # Regularize only at the numerical noise level. Away from the pinhole
+    # reference these pixels carry no usable SCC information.
+    regularization = max(float(np.max(reference_power)) * 1e-12, np.finfo(float).tiny)
+    if sideband_sign == 1:
+        estimate = cross_term * reference / (reference_power + regularization)
+    else:
+        estimate = np.conj(cross_term) * reference / (reference_power + regularization)
+    return np.asarray(estimate, dtype=np.complex128)

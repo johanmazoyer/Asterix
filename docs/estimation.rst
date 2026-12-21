@@ -184,4 +184,27 @@ Currenlty not available
 
 SCC Estimation
 +++++++++++++++++++++++
-Currenlty not available
+The SCC (Self-Coherent Camera) can be simulated as an optical element: setting ``scc = True`` in ``[Coronaconfig]``
+adds a reference pinhole in the opaque part of the Lyot stop (see ``scc_ref_diam``, ``scc_ref_separation`` and
+``scc_ref_pos_angle``), which produces interference fringes in the science focal plane.
+
+Two estimators are available:
+
+- ``estimation = 'scc_chopper'`` measures the focal field with the pinhole open and closed, forms the
+  intensity difference (the chopper measurement), then FFT, radial Tukey window around the lateral OTF lobe,
+  and inverse FFT to recover the complex cross-term in the focal plane.
+- ``estimation = 'scc_classical'`` uses only the image with the pinhole open. FFT, radial Tukey window
+  around the lateral OTF lobe, recentre, and inverse FFT to obtain the complex measurement used in the dark hole.
+
+For ``scc_chopper``, the reference field is obtained from the difference of the two complex fields. Isolating one
+sideband gives the coronagraphic field multiplied by the conjugate reference field; dividing by that reference
+reconstructs the complex focal field. For ``scc_classical``, no off-pinhole image or on/off difference is used. Its
+interaction matrix is measured with the same on-image Tukey measurement. Set ``DM_basis = 'fourier'`` in
+``[Correctionconfig]`` for Fourier-mode calibration. The science image uses ``pinhole_scc = 'off'``; only the SCC
+measurement opens the pinhole.
+
+``scc_sideband_radius`` is the optional window radius in native science-OTF pixels (zero selects the automatic
+value), ``scc_tukey_fraction`` controls the cosine taper, and ``scc_sideband`` selects ``'plus'`` or ``'minus'``.
+The SCC estimators support monochromatic or multi-wavelength acquisition. Chopper probes contain complex
+on/off fields, while classical probes contain one real on-pinhole image. Photon-noise probes and
+``broadband_pwprobes`` are not implemented.

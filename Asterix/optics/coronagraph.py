@@ -1,7 +1,8 @@
 import os
+import warnings
 import numpy as np
 
-from Asterix.utils import save_plane_in_fits, crop_or_pad_image
+from Asterix.utils import save_plane_in_fits, crop_or_pad_image, rebin
 import Asterix.optics.optical_systems as optsy
 import Asterix.optics.pupil as pupil
 import Asterix.optics.propagation_functions as prop
@@ -42,11 +43,17 @@ class Coronagraph(optsy.OpticalSystem):
 
         self.corona_type = coroconfig["corona_type"].lower()
 
+        # Self-Coherent Camera (SCC) option, see [Coronaconfig]['scc'] parameter
+        self.scc = coroconfig["scc"] if "scc" in coroconfig else False
+
         # Special case of the perfect coronagraph
         # (defined here : https://compass.pages.obspm.fr/website/tutorials/2023-07-19-coronagraph/)
         # we skip all definition as this coronagraph doe not have the normal attribute of a coronagraph
         # (no apodizer, no focal plane mask, no Lyot stop).
         if self.corona_type == "perfect":
+            if self.scc:
+                raise ValueError("Cannot use the SCC with a perfect coronagraph: the SCC reference pinhole "
+                                 "is added in the Lyot stop and a perfect coronagraph has no Lyot stop.")
             if modelconfig['filename_instr_pup'] == "Clear":
                 raise ValueError("Cannot have a perfect coronagraph without a pupil: set modelconfig['filename_instr_pup'] to something not 'Clear'.")
 
@@ -77,7 +84,7 @@ class Coronagraph(optsy.OpticalSystem):
 
         self.achrom_phase_coro = coroconfig["achrom_phase_coro"]
 
-        # The way we define the focal plane mask depends on the type of coronagraph (fqpm, HLC, Vortex, etc),
+        # The way we define the focal plane mask depends on the type of coronagraph (fqpm, slpm, HLC, Vortex, etc),
         # but also on the propagation method (mft, fft, etc). For most propagation methods, there are internal
         # propagation parameters that can be adjusted (usually at least the number of pixels in the focal plane),
         # which will have an impact on the precision of the simulation. These parameters are not physical parameters
@@ -96,7 +103,7 @@ class Coronagraph(optsy.OpticalSystem):
             rad_LyotFP_pix = self.rad_lyot_fpm * self.Lyot_fpm_sampling
             self.dim_fpm = 2 * int(2.2 * rad_LyotFP_pix / 2)
 
-        elif self.corona_type == "wrapped_vortex":
+        elif self.corona_type in ["wrapped_vortex"]:
             self.prop_apod2lyot = 'regional-sampling'
             if self.prad < 100:
                 raise ValueError("In regional-sampling mode, [modelconfig]['diam_pup_in_pix'] parameter must "
@@ -107,12 +114,19 @@ class Coronagraph(optsy.OpticalSystem):
             self.dim_fpm = 300
             self.nbrs_res_list = [10, 78]
 
-        elif self.corona_type in ("vortex", "fqpm", "knife"):
+        elif self.corona_type in ("vortex", "fqpm", "knife", "slpm"):
             self.prop_apod2lyot = 'mft'
 
         else:
             raise ValueError(f"The requested coronagraph mode '{self.corona_type}' does not exist "
                              "([Coronaconfig]['corona_type'] parameter)")
+
+        # In case of the mft and regional-sampling propagations, the field in the Lyot plane is only
+        # computed over the geometric pupil and zero-padded outside, so the light diffracted there and seen by
+        # the pinhole would be missing if SCC is used. We therefore force fft propagation in that case.
+        # Babinet coronagraphs (classiclyot, hlc) stay with mft-babinet and is adapted to the SCC.
+        if self.scc and self.prop_apod2lyot != 'mft-babinet':
+            self.prop_apod2lyot = 'fft'
 
         # In the case of the fft propagation, the size of the focal plane is directly linked to the size of
         # the pupil plane and depends on the WL.
@@ -168,6 +182,15 @@ class Coronagraph(optsy.OpticalSystem):
             if self.achrom_phase_coro:
                 self.string_os += '_' + "achrom"
 
+        elif self.corona_type == "slpm":
+            # we use the same error as for the FQPM, but it can be changed in the future if needed.
+            # (we actually never used the err_fqpm kw)
+            self.err_slpm = coroconfig["err_fqpm"]
+            self.FPmsk = self.SLPM()
+            if self.achrom_phase_coro:
+                self.string_os += '_' + "achrom"
+            self.perfect_coro = True
+
         if coroconfig["filename_instr_lyot"] == "RoundPup":
             ratio_rad_lyot = coroconfig["diam_lyot_in_m"] / self.diam_pup_in_m
         else:
@@ -180,6 +203,59 @@ class Coronagraph(optsy.OpticalSystem):
                                     Model_local_dir=Model_local_dir)
 
         self.string_os += '_LS' + self.lyot_pup.string_os
+
+        # Self-Coherent Camera (SCC, Baudoz et al. 2006): we add a small reference pinhole in the
+        # the Lyot stop to create fringes that encode the complex electric field.
+        if self.scc:
+            # SCC pinhole position is defined in polar coordinates:
+            # scc_ref_separation: radial distance from optical axis in units of Lyot stop diameter D_L
+            # scc_ref_pos_angle: angle in degrees, counter-clockwise from the x-axis
+            # scc_ref_diam: pinhole diameter in units of the Lyot stop diameter D_L
+            self.diam_lyot_pix = 2 * self.prad * ratio_rad_lyot
+            self.scc_ref_hole_rad_pix = coroconfig["scc_ref_diam"] * self.diam_lyot_pix / 2
+
+            angle_rad = np.deg2rad(coroconfig["scc_ref_pos_angle"])
+            scc_ref_x = coroconfig["scc_ref_separation"] * np.cos(angle_rad)
+            scc_ref_y = coroconfig["scc_ref_separation"] * np.sin(angle_rad)
+            self.scc_ref_hole_pos_pix = np.array([scc_ref_x, scc_ref_y]) * self.diam_lyot_pix
+
+            # the optical axis is in between the 4 central pixels of the pupil plane arrays
+            center_pix = self.dim_overpad_pupil / 2 - 0.5
+            hole_center_pix = center_pix + self.scc_ref_hole_pos_pix
+
+            # the Lyot plane array is square: the pinhole fits if it fits along each axis
+            if np.any(np.abs(self.scc_ref_hole_pos_pix) + self.scc_ref_hole_rad_pix >= self.dim_overpad_pupil / 2):
+                raise ValueError("The SCC reference pinhole does not fit in the Lyot plane array: decrease "
+                                 "[Coronaconfig]['scc_ref_separation'] or increase [modelconfig]['overpadding_pupilplane_factor'].")
+            # the reference pinhole must sample the light blocked by the Lyot stop, so its center must be
+            # in the opaque part of the Lyot stop (outside its clear aperture)
+            if np.any(self.lyot_pup.pup[..., int(np.round(hole_center_pix[1])),
+                                        int(np.round(hole_center_pix[0]))] > 0):
+                raise ValueError("The SCC reference pinhole must be located outside its clear aperture). Change "
+                                 "[Coronaconfig]['scc_ref_separation'] (in units of the "
+                                 "Lyot stop diameter, e.g. above 0.5 for a RoundPup Lyot stop).")
+
+            # Eq. 25 of Mazoyer et al. 2013: the pinhole must be further than (3/2 D_L + D_ref/2) from the optical axis
+            scc_min_sep = 1.5 + coroconfig["scc_ref_diam"] / 2
+            scc_hole_dist = coroconfig["scc_ref_separation"]
+            if scc_hole_dist <= scc_min_sep:
+                warnings.warn(f"The SCC reference pinhole is at r = {scc_hole_dist:.2f} Lyot-stop diameters "
+                              f"from the axis, closer than the minimum 3/2 D_L + D_ref/2 = {scc_min_sep:.2f} "
+                              f"(D_L = Lyot stop diameter, "
+                              f"D_ref = pinhole diameter = {coroconfig['scc_ref_diam']:.2f} D_L) "
+                              "required by Eq. 25 of Mazoyer et al. 2013 (A&A 555, A86) for the lateral peaks of the "
+                              "image FFT to be separated from the central peak. Increase "
+                              "[Coronaconfig]['scc_ref_separation'] (and [modelconfig]['overpadding_pupilplane_factor'] "
+                              "if the pinhole no longer fits in the simulated Lyot plane).")
+
+            self.scc_ref_hole = scc_reference_hole(self.dim_overpad_pupil,
+                                                     self.scc_ref_hole_rad_pix,
+                                                     hole_x=self.scc_ref_hole_pos_pix[0],
+                                                     hole_y=self.scc_ref_hole_pos_pix[1],
+                                                     grey_pup_bin_factor=self.grey_pup_bin_factor)
+            # transmission of the Lyot stop with the reference pinhole (capped at 1 where they overlap)
+            self.lyot_pup.pup = np.clip(self.lyot_pup.pup + self.scc_ref_hole, 0., 1.)
+            self.string_os += '_SCC'
 
         if self.prop_apod2lyot in ['mft', 'mft-babinet'] and self.precalculate_mft_matrices:
 
@@ -215,10 +291,20 @@ class Coronagraph(optsy.OpticalSystem):
                 self.BB_direct.append(b)
                 self.norm0_direct.append(c)
 
+                # with the SCC (babinet propagation only, the other modes are switched to fft),
+                # the focal plane -> Lyot plane propagation is computed over the full overpadded
+                # array so that the light outside the geometric pupil, seen by the SCC reference
+                # pinhole, is evaluated. nbres is scaled with dim_output to keep the output at
+                # 1 pupil pixel per pixel.
+                if self.scc:
+                    dim_lyot_output = self.dim_overpad_pupil
+                else:
+                    dim_lyot_output = int(2 * self.prad)
+
                 a, b, c = prop.mft(np.zeros((dim_science_here, dim_science_here)),
                                    real_dim_input=dim_science_here,
-                                   dim_output=int(2 * self.prad),
-                                   nbres=dim_science_here / fpm_sampling_here / lambda_ratio,
+                                   dim_output=dim_lyot_output,
+                                   nbres=dim_science_here / fpm_sampling_here / lambda_ratio * dim_lyot_output / (2 * self.prad),
                                    inverse=True,
                                    norm='ortho',
                                    returnAABB=True,
@@ -258,10 +344,13 @@ class Coronagraph(optsy.OpticalSystem):
 
                 # do a propagation once with self.perfect_Lyot_pupil = 0 to
                 # measure the Lyot pupil that will be removed after
+                # With the SCC, this measurement is done without the reference pinhole
+                # otherwise the reference wave transmitted by the pinhole would be subtracted as well.
                 self.perfect_Lyot_pupil = [0] * self.nb_wav
                 for i, wave_here in enumerate(self.wav_vec):
                     self.perfect_Lyot_pupil[i] = self.EF_through(
-                        entrance_EF=pup_for_perfect_coro.EF_through(wavelength=wave_here), wavelength=wave_here)
+                        entrance_EF=pup_for_perfect_coro.EF_through(wavelength=wave_here),
+                        wavelength=wave_here)
             else:
                 # In this case we have a coronagraph entrance pupil.
                 # Do a propagation once with self.perfect_Lyot_pupil = 0 to
@@ -279,6 +368,7 @@ class Coronagraph(optsy.OpticalSystem):
                    noFPM=False,
                    EF_aberrations_introduced_in_LS=1.,
                    dir_save_all_planes=None,
+                   pinhole_scc="off",
                    **kwargs):
         """Propagate the electric field from the apodizer plane before the
         apodizer pupil to the Lyot plane after the Lyot pupil.
@@ -303,6 +393,11 @@ class Coronagraph(optsy.OpticalSystem):
         dir_save_all_planes : string or None, default None
             If not None, absolute directory to save all planes in fits for debugging purposes.
             This can generate a lot of fits especially if in a loop, use with caution.
+        pinhole_scc : "on", "off" or bool, default "off"
+            Whether the SCC reference pinhole is open during this propagation. The default
+            "off" applies the Lyot stop without the reference pinhole.
+            "on" requires the coronagraph to have been initialized with scc=True.
+            This keyword is forwarded by todetector() and todetector_intensity().
 
         Returns
         --------
@@ -315,6 +410,20 @@ class Coronagraph(optsy.OpticalSystem):
 
         if wavelength is None:
             wavelength = self.wavelength_0
+
+        # resolve the pinhole_scc keyword: default "off", the pinhole is only opened with "on"
+        if isinstance(pinhole_scc, str):
+            if pinhole_scc.lower() == "on":
+                pinhole_scc = True
+            elif pinhole_scc.lower() == "off":
+                pinhole_scc = False
+            else:
+                raise ValueError(f"pinhole_scc must be 'on' or 'off' (or a boolean), got '{pinhole_scc}'")
+        if not isinstance(pinhole_scc, (bool, np.bool_)):
+            raise ValueError(f"pinhole_scc must be 'on' or 'off' (or a boolean), got {pinhole_scc}")
+        if pinhole_scc and not self.scc:
+            raise ValueError("pinhole_scc='on' was requested but this coronagraph was initialized with "
+                             "[Coronaconfig]['scc'] = False: the SCC reference pinhole is not defined.")
 
         if dir_save_all_planes is not None:
             name_plane = 'EF_PP_before_apod' + f'_wl{int(wavelength * 1e9)}'
@@ -376,11 +485,15 @@ class Coronagraph(optsy.OpticalSystem):
                 save_plane_in_fits(dir_save_all_planes, name_plane, np.fft.fftshift(corono_focal_plane * FPmsk))
 
             # Focal plane to Lyot plane
-            lyotplane_before_lyot = prop.fft_choosecenter(corono_focal_plane * FPmsk,
-                                                          inverse=True,
-                                                          center_pos='bb',
-                                                          norm='ortho',
-                                                          dtype_complex=self.dtype_complex)
+            # the fft focal plane array (dim_fp_fft) is generally larger than the Lyot plane array:
+            # we crop the central dim_overpad_pupil part, which covers the full Lyot plane array
+            # including the region outside the geometric pupil where the SCC pinhole can sit
+            lyotplane_before_lyot = crop_or_pad_image(prop.fft_choosecenter(corono_focal_plane * FPmsk,
+                                                                            inverse=True,
+                                                                            center_pos='bb',
+                                                                            norm='ortho',
+                                                                            dtype_complex=self.dtype_complex),
+                                                      self.dim_overpad_pupil)
 
         elif self.prop_apod2lyot == "mft-babinet":
             # Apod plane to focal plane
@@ -433,11 +546,17 @@ class Coronagraph(optsy.OpticalSystem):
                              only_mat_mult=True,
                              dtype_complex=self.dtype_complex), self.dim_overpad_pupil)
             else:
+                # with the SCC, the Lyot plane is computed over the full overpadded array
+                # (see the inverse MFT matrix measurement in __init__)
+                if self.scc:
+                    dim_lyot_output = self.dim_overpad_pupil
+                else:
+                    dim_lyot_output = int(2 * self.prad)
                 lyotplane_before_lyot_central_part = crop_or_pad_image(
                     prop.mft(corono_focal_plane * (1 - FPmsk),
                              real_dim_input=dim_science_here,
-                             dim_output=int(2 * self.prad),
-                             nbres=dim_science_here / fpm_sampling_here / lambda_ratio,
+                             dim_output=dim_lyot_output,
+                             nbres=dim_science_here / fpm_sampling_here / lambda_ratio * dim_lyot_output / (2 * self.prad),
                              inverse=True,
                              norm='ortho',
                              dtype_complex=self.dtype_complex), self.dim_overpad_pupil)
@@ -540,7 +659,16 @@ class Coronagraph(optsy.OpticalSystem):
         lyotplane_before_lyot *= EF_aberrations_introduced_in_LS
 
         # Field after filtering by Lyot stop
-        lyotplane_after_lyot = self.lyot_pup.EF_through(entrance_EF=lyotplane_before_lyot, wavelength=wavelength)
+        if self.scc and not pinhole_scc:
+            # pinhole_scc="off": apply the Lyot stop without the SCC reference pinhole.
+            lyot_stop = self.lyot_pup.pup
+            if lyot_stop.ndim == 3:
+                lyot_stop = lyot_stop[self.wav_vec.tolist().index(wavelength)]
+            lyot_stop = np.clip(lyot_stop - self.scc_ref_hole, 0., 1.)
+            lyotplane_after_lyot = lyotplane_before_lyot * lyot_stop
+        else:
+            # Lyot stop including the SCC reference pinhole (if the coronagraph has one)
+            lyotplane_after_lyot = self.lyot_pup.EF_through(entrance_EF=lyotplane_before_lyot, wavelength=wavelength)
 
         if self.perfect_coro & (not noFPM):
             lyotplane_after_lyot = lyotplane_after_lyot - self.perfect_Lyot_pupil[self.wav_vec.tolist().index(
@@ -594,6 +722,58 @@ class Coronagraph(optsy.OpticalSystem):
                 fqpm.append(self.EF_from_phase_and_ampl(phase_abb=phase4q, wavelengths=wav))
 
         return fqpm
+
+    def SLPM(self):
+        """Create a Six-Level Phase Mask coronagraph.
+
+        Six sectors (boundaries at 0/90/135/180/270/315 deg clockwise from
+        the top vertical line) with phase shifts of 0, pi or 2pi at the
+        design wavelength, as in Patru et al. 2018, Opt. Express 26, 10007.
+
+        AUTHOR : Johan Mazoyer (adapted from the FQPM routine)
+
+        Returns
+        --------
+        slpm : list of len(self.wav_vec) 2D arrays
+            Complex transmission of the SLPM mask at all wavelengths.
+        """
+
+        if self.prop_apod2lyot == "fft":
+            maxdimension_array_fpm = np.max(self.dim_fp_fft)
+        elif self.prop_apod2lyot == "mft":
+            maxdimension_array_fpm = self.dimScience
+        else:
+            maxdimension_array_fpm = self.dim_fpm
+
+        phase_slpm = slpm_mask(maxdimension_array_fpm)
+
+        slpm = []
+        for i, wav in enumerate(self.wav_vec):
+            if self.prop_apod2lyot == "fft":
+                dim_fp = self.dim_fp_fft[i]
+            elif self.prop_apod2lyot == "mft":
+                dim_fp = self.dimScience
+            else:
+                dim_fp = self.dim_fpm
+
+            slpm_thick_cut = crop_or_pad_image(phase_slpm, dim_fp)
+
+            # Phase error applied on the etched (non-zero) sectors only,
+            # keeping the 0 / pi / 2pi level structure intact.
+            phase6lvl = slpm_thick_cut.copy()
+
+            # add error in the width of the mask
+            phase6lvl[np.where(slpm_thick_cut != 0)] += self.err_slpm
+
+            if self.achrom_phase_coro:
+                # If we want to do an achromatic slpm, we do not include a variation
+                # of the phase with the wl.
+                slpm.append(np.exp(1j * phase6lvl, dtype=self.dtype_complex))
+            else:
+                # In the general case, we use the EF_from_phase_and_ampl which handle the phase chromaticity.
+                slpm.append(self.EF_from_phase_and_ampl(phase_abb=phase6lvl, wavelengths=wav))
+
+        return slpm
 
     def Vortex(self, vortex_charge=2):
         """Create a vortex coronagraph with charge 'vortex_charge'.
@@ -827,6 +1007,104 @@ def fqpm_mask(dim):
 
     return fqpm_thick
 
+
+def scc_reference_hole(dim_pp, hole_rad, hole_x=0., hole_y=0., grey_pup_bin_factor=1):
+    """Create the reference pinhole of a Self-Coherent Camera (SCC): a small round
+    aperture centered at (hole_x, hole_y) pixels from the optical axis in an array
+    of size dim_pp.
+
+    The optical axis is in between the 4 central pixels (same convention as
+    phase_ampl.roundpupil with center_pos='b'), x is along the second array axis
+    and y along the first array axis.
+
+    All lengths (hole_rad, hole_x, hole_y) are expressed in pixels of the *output*
+    array of size dim_pp, i.e. the same pixel units as the pupil radius prad in the
+    pupil plane. They are NOT expressed in pixels of the oversampled array used
+    internally when grey_pup_bin_factor > 1 (see below).
+
+    Parameters
+    ----------
+    dim_pp : int
+        Size of the output array (in pixels).
+    hole_rad : float
+        Radius of the reference pinhole in pixels of the output array (dim_pp).
+        Must be >= 1 output pixel.
+    hole_x : float, default 0.
+        Position of the center of the pinhole along the x axis, in pixels of the
+        output array.
+    hole_y : float, default 0.
+        Position of the center of the pinhole along the y axis, in pixels of the
+        output array.
+    grey_pup_bin_factor : int, default 1
+        Edge smoothing factor (same convention as phase_ampl.roundpupil). If > 1,
+        the pinhole is first drawn on an oversampled array of size
+        dim_pp * grey_pup_bin_factor, with radius hole_rad * grey_pup_bin_factor and
+        center at (hole_x * grey_pup_bin_factor, hole_y * grey_pup_bin_factor), and
+        this array is then rebinned by grey_pup_bin_factor (rebin with
+        center_on_pixel=False, which preserves the between-4-pixels centering).
+        The returned hole therefore has exactly the requested radius and position in
+        output pixels; only its edge is smoothed over ~1 output pixel.
+
+    Returns
+    -------
+    hole : 2D array of size (dim_pp, dim_pp)
+        Transmission of the reference pinhole (1 inside the hole, 0 outside, with grey
+        values at the edge if grey_pup_bin_factor > 1).
+    """
+    if hole_rad < 1:
+        raise ValueError(f"The SCC reference pinhole radius ({hole_rad} pixel) must be >= 1 pixel. "
+                         "Increase [Coronaconfig]['scc_ref_diam'] or [modelconfig]['diam_pup_in_pix'].")
+
+    if grey_pup_bin_factor > 1:
+        dim_large = dim_pp * grey_pup_bin_factor
+        xx, yy = np.meshgrid(np.arange(dim_large) - dim_large // 2 + 0.5,
+                             np.arange(dim_large) - dim_large // 2 + 0.5)
+        rr = np.hypot(xx - hole_x * grey_pup_bin_factor, yy - hole_y * grey_pup_bin_factor)
+        hole_large = np.zeros((dim_large, dim_large))
+        hole_large[rr <= hole_rad * grey_pup_bin_factor] = 1.
+        hole = rebin(hole_large, factor=grey_pup_bin_factor, center_on_pixel=False)
+    else:
+        xx, yy = np.meshgrid(np.arange(dim_pp) - dim_pp // 2 + 0.5,
+                             np.arange(dim_pp) - dim_pp // 2 + 0.5)
+        rr = np.hypot(xx - hole_x, yy - hole_y)
+        hole = np.zeros((dim_pp, dim_pp))
+        hole[rr <= hole_rad] = 1.
+
+    return hole
+
+def slpm_mask(dim):
+    """Phase map of a Six-Level Phase Mask (SLPM).
+
+    Six sectors with boundaries at 0/90/135/180/270/315 deg (clockwise
+    from the vertical top line) and uniform phase shifts of pi, 0 or 2pi
+    at the design wavelength (Patru et al. 2018, Opt. Express 26, 10007).
+
+    Parameters
+    ----------
+    dim : int
+        Size of the square output array, in pixels.
+
+    Returns
+    -------
+    mask : 2D array
+        Phase shift (rad) of the SLPM at each pixel.
+    """
+    y, x = np.indices((dim, dim))
+    xc = yc = (dim - 1) / 2.0
+
+    # Azimuth in degrees, clockwise from the top vertical, in [0, 360)
+    theta = np.degrees(np.arctan2(x - xc, -(y - yc))) % 360.0
+
+    # Sector boundaries and phase levels, clockwise from the top.
+    # Diagonal transitions (135, 315 deg) are 0-2pi; horizontal/vertical
+    # transitions are pi-type, as described in Patru et al. 2018.
+    bounds = [0, 90, 135, 180, 270, 315, 360]
+    levels = [np.pi, 0.0, 2 * np.pi, np.pi, 0.0, 2 * np.pi]
+
+    mask = np.zeros((dim, dim))
+    for i in range(6):
+        mask[(theta >= bounds[i]) & (theta < bounds[i + 1])] = levels[i]
+    return mask
 
 def create_wrapped_vortex_mask(dim,
                                thval,

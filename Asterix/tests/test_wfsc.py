@@ -36,9 +36,8 @@ def quick_run_no_save(config, data_dir):
     # Initialize the corrector
     corrector = Corrector(Correctionconfig,
                           thd2,
-                          estimator.dimEstim,
+                          estimator,
                           maskEstim=maskEstim,
-                          wav_vec_estim=estimator.wav_vec_estim,
                           matrix_dir=matrix_dir,
                           silence=silence)
 
@@ -74,7 +73,9 @@ def test_1dm_correction():
 
     # Load configuration file
     config = read_parameter_file(parameter_file_test,
-                                 NewMODELconfig={'diam_pup_in_pix': 100},
+                                NewMODELconfig={
+                                     'overpadding_pupilplane_factor': 1.0
+                                 },
                                  NewDMconfig={'DM1_active': False},
                                  NewEstimationconfig={'estimation': 'pw'},
                                  NewCorrectionconfig={
@@ -101,8 +102,11 @@ def test_2dm_correction():
     parameter_file_test = os.path.join(Asterix_root, 'tests', "param_file_tests.ini")
 
     # Load configuration file
-    config = read_parameter_file(parameter_file_test,
-                                 NewMODELconfig={'diam_pup_in_pix': 100},
+    config = read_parameter_file(parameter_file_test,\
+                                NewMODELconfig={
+                                    'diam_pup_in_pix': 100,
+                                     'overpadding_pupilplane_factor': 2.0
+                                 },
                                  NewDMconfig={'DM1_active': True},
                                  NewEstimationconfig={'estimation': 'perfect'},
                                  NewCorrectionconfig={
@@ -128,8 +132,8 @@ def test_2dm_polychromatic_correction():
     # Load configuration file
     config = read_parameter_file(parameter_file_test,
                                  NewMODELconfig={
-                                     'diam_pup_in_pix': 100,
-                                     'Delta_wav': 80e-9
+                                     'Delta_wav': 80e-9,
+                                     'overpadding_pupilplane_factor': 2.0
                                  },
                                  NewDMconfig={'DM1_active': True},
                                  NewEstimationconfig={
@@ -160,7 +164,7 @@ def test_2dm_correction_roman():
     config = read_parameter_file(parameter_file_test,
                                  NewMODELconfig={
                                      'filename_instr_pup': 'RomanPup',
-                                     'diam_pup_in_pix': 100
+                                     'overpadding_pupilplane_factor': 2.0
                                  },
                                  NewCoronaconfig={
                                      'filename_instr_apod': 'Clear',
@@ -185,9 +189,51 @@ def test_2dm_correction_roman():
     assert best_contrast_2DM < 2e-8, "Best contrast 2DM Roman HLC should be < 2e-8"
 
 
+def test_scc_chopper_empirical_correction():
+    # Load the test parameter file
+    parameter_file_test = os.path.join(Asterix_root, 'tests', "param_file_tests.ini")
+
+    # Load configuration file with SCC chopper empirical parameters
+    config = read_parameter_file(parameter_file_test,
+                                NewMODELconfig={
+                                     'overpadding_pupilplane_factor': 3.5
+                                 },
+                                 NewDMconfig={
+                                     'DM1_active': False,
+                                     'DM2_active': True,
+                                 },
+                                 NewCoronaconfig={
+                                     'corona_type': 'fqpm',
+                                     'scc': True,
+                                 },
+                                 NewEstimationconfig={
+                                     'estimation': 'scc_chopper',
+                                 },
+                                 NewCorrectionconfig={
+                                     'DM_basis': 'fourier',
+                                     'SmallPhaseHypEFC': True,
+                                     'correction_algorithm': 'efc',
+                                     'amplitudeEFC': 1,
+                                     'regularization': 'truncation',
+                                     'matrix_mode': 'empirical'
+                                 },
+                                 NewLoopconfig={
+                                     'Number_matrix': 1,
+                                     'Nbiter_corr': [5],
+                                     'Nbmode_corr': [320],
+                                 })
+
+    test_dir = get_data_dir(datadir="asterix_test_dir")
+    best_contrast = quick_run_no_save(config, test_dir)
+    print(f"SCC chopper empirical best contrast: {best_contrast:.2e}")
+
+    assert best_contrast < 1e-4, \
+        f"SCC chopper empirical best contrast should be < 1e-4 (got {best_contrast:.2e})"
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup(request):
-    """Cleanup a testing directory once we are finished,  because we want the matrices 
+    """Cleanup a testing directory once we are finished,  because we want the matrices
     to be redone everytime in testing.
     Found here https://stackoverflow.com/a/52873379
     """
