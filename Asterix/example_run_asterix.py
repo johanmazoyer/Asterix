@@ -50,14 +50,15 @@ parameter_file_path = os.path.join(your_directory, your_parameter_file_name)
 
 start_time = time.time()
 main_THD.runthd2(parameter_file_path,
-                 NewDMconfig={'DM1_active': False},
+                 NewMODELconfig={'overpadding_pupilplane_factor': 3},
+                 NewDMconfig={'DM1_active': True},
                  NewEstimationconfig={'estimation': 'scc_classical'},
                  NewCoronaconfig={'scc': True},
                  NewCorrectionconfig={
-                     'DH_side': "Right",
+                     'matrix_mode': "empirical",
+                     'DH_side': "Full",
                      'correction_algorithm': "efc",
                      'DM_basis': "fourier",
-                     'Nbmodes_OnTestbed': 330
                  },
                  NewLoopconfig={
                      'Nbiter_corr': [5, 10],
@@ -65,6 +66,8 @@ main_THD.runthd2(parameter_file_path,
                  },
                  NewSIMUconfig={'Name_Experiment': "My_scc_classical_experiment"})
 print('time correction 1DM scc_classical estim efc', time.time() - start_time)
+
+asd
 
 start_time = time.time()
 main_THD.runthd2(parameter_file_path,

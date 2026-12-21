@@ -226,7 +226,7 @@ class Coronagraph(optsy.OpticalSystem):
             # the Lyot plane array is square: the pinhole fits if it fits along each axis
             if np.any(np.abs(self.scc_ref_hole_pos_pix) + self.scc_ref_hole_rad_pix >= self.dim_overpad_pupil / 2):
                 raise ValueError("The SCC reference pinhole does not fit in the Lyot plane array: decrease "
-                                 "[Coronaconfig]['scc_ref_diam'] or [Coronaconfig]['scc_ref_separation'].")
+                                 "[Coronaconfig]['scc_ref_separation'] or increase [modelconfig]['overpadding_pupilplane_factor'].")
             # the reference pinhole must sample the light blocked by the Lyot stop, so its center must be
             # in the opaque part of the Lyot stop (outside its clear aperture)
             if np.any(self.lyot_pup.pup[..., int(np.round(hole_center_pix[1])),
