@@ -22,6 +22,7 @@ def test_def_thd():
 
     # wrapped vortex coronagraph
     model_config = config["modelconfig"]
+    model_config.update({"diam_pup_in_pix": 200})
     dm_config = config["DMconfig"]
     corona_config = config["Coronaconfig"]
     dm_config['DM2_active'] = True

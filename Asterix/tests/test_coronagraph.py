@@ -16,6 +16,8 @@ def test_all_coronagraphs():
 
     # Reassign the parameter groups to variables
     modelconfig = config["modelconfig"]
+    modelconfig.update({"diam_pup_in_pix": 200})
+
     Coronaconfig = config["Coronaconfig"]
     Coronaconfig.update({"filename_instr_apod": "RoundPup"})
 
@@ -49,6 +51,7 @@ def test_all_coronagraphs_polychromatic():
     config = read_parameter_file(parameter_file_test)
 
     config["modelconfig"]["Delta_wav"] = 30e-9
+    config["modelconfig"]["diam_pup_in_pix"] = 200
     config["modelconfig"]["nb_wav"] = 3
 
     # Reassign the parameter groups to variables
