@@ -730,13 +730,15 @@ def scc_sideband_position(coronagraph, image_dim, wavelength=None):
 def scc_default_sideband_radius(coronagraph, image_dim, wavelength=None):
     """Estimate the radial extent of an SCC sideband in OTF pixels.
 
-    The radius is inflated by 10% so the Tukey window flat top extends
-    slightly beyond the lateral lobe, keeping the taper outside the lobe.
+    The lateral OTF peak is the cross-correlation of the Lyot stop and the
+    reference pinhole, so its radius is (D_Lyot + D_pinhole) / 2 in the Lyot
+    plane, scaled to OTF pixels.
     """
     ratio = 1. if wavelength is None else wavelength / coronagraph.wavelength_0
-    pupil_extent = coronagraph.prad + coronagraph.scc_ref_hole_rad_pix
+    lyot_radius_pix = coronagraph.diam_lyot_pix / 2
+    pupil_extent = lyot_radius_pix + coronagraph.scc_ref_hole_rad_pix
     lobe_radius = pupil_extent * image_dim / (2 * coronagraph.prad * coronagraph.Science_sampling * ratio)
-    return lobe_radius * 1.1
+    return lobe_radius
 
 
 def scc_extract_sideband(differential_intensity,
